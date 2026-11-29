@@ -733,7 +733,7 @@ function renderSdkGuide() {
         <li><strong>半开区间检查</strong>：<code>[start, end)</code> 必须包含整个变量宽度（<code>addr + width &lt;= end</code> 且防 32 位溢出）。当前工作区：<code>${esc(rangesText || '未设置')}</code>。</li>
         <li><strong>以实际链接脚本为准</strong>：导出库前请核对 Keil <code>.sct</code> / GCC <code>.ld</code> / IAR <code>.icf</code> 与编译输出的 <code>.map</code>，不可套用其他型号 MCU 内存表。</li>
         <li><strong>指纹只算 NUL 前字符串</strong>：<code>g_telemetry_build_stamp</code> 必须为 <code>extern "C"</code> 全局字符数组（非 4 字节整数），仅到首个 <code>'\\0'</code> 计算 CRC32（<code>0xEDB88320</code>）。</li>
-        <li><strong>增量构建强制刷新指纹</strong>：严禁复用旧 <code>axon_build_stamp.o</code>，否则地址变化后旧帧仍会通过校验。Keil 勾选 <strong>Always Build</strong>；CMake/Ninja 用 <code>OUTPUT axon_stamp.force axon_stamp.h</code> + <code>OBJECT_DEPENDS</code> + <code>-DAXON_BUILD_STAMP_HEADER</code>（<strong>勿用 <code>PRE_BUILD</code></strong>，Ninja 下它在编译后才执行）；Makefile 依赖 <code>.PHONY</code>；IAR 在 Pre-build 删除旧 <code>.o</code>。</li>
+        <li><strong>增量构建强制刷新指纹</strong>：严禁复用旧 <code>axon_build_stamp.o</code>，否则地址变化后旧帧仍会通过校验。Keil 勾选 <strong>Always Build</strong>；CMake（Ninja/Make/VS 通用）用 <code>OUTPUT axon_stamp.force axon_build_stamp_gen.c</code> + <code>target_sources()</code> 替代静态 <code>axon_build_stamp.c</code>（<strong>勿用 <code>PRE_BUILD</code></strong>，也勿依赖 VS 不支持的 <code>OBJECT_DEPENDS</code>）；Makefile 依赖 <code>.PHONY</code>；IAR 在 Pre-build 删除旧 <code>.o</code>。</li>
       </ul>
     </article>
     <article class="sdk-guide-card">

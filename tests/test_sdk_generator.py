@@ -64,6 +64,13 @@ class SdkGeneratorTests(unittest.TestCase):
                 self.assertIn('CMake', files['README_AXON.md'])
                 self.assertIn('axon_stamp.force', files['README_AXON.md'])
                 self.assertIn('切勿使用 `add_custom_command(... PRE_BUILD)`', files['README_AXON.md'])
+                # Verify CMake snippet keeps literal quotes and \n escapes intact and avoids OBJECT_DEPENDS
+                self.assertIn(
+                    r'file(WRITE "${STAMP_OUT}" "#define AXON_BUILD_STAMP \"${_ts} ${_rnd}\"\n#include \"axon_build_stamp.c\"\n")',
+                    files['README_AXON.md'],
+                )
+                self.assertIn('target_sources(your_firmware PRIVATE "${AXON_STAMP_C}")', files['README_AXON.md'])
+                self.assertNotIn('OBJECT_DEPENDS "${', files['README_AXON.md'])
                 self.assertIn('Makefile', files['README_AXON.md'])
                 self.assertIn('IAR', files['README_AXON.md'])
                 self.assertIn('严禁在 UART/DMA ISR 中直接调用', files['README_AXON.md'])
@@ -292,6 +299,19 @@ class SdkGeneratorTests(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(header_stamp_compile.returncode, 0, header_stamp_compile.stderr)
+
+            # Verify generated CMake wrapper pattern (#define AXON_BUILD_STAMP + #include "axon_build_stamp.c") compiles cleanly
+            gen_wrapper = root / 'axon_build_stamp_gen.c'
+            gen_wrapper.write_text(
+                '#define AXON_BUILD_STAMP "2026-11-30 01:25:00 a9B3xZ"\n#include "axon_build_stamp.c"\n',
+                encoding='utf-8',
+            )
+            wrapper_compile = subprocess.run(
+                [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(sdk_dir),
+                 '-c', str(gen_wrapper), '-o', str(root / 'stamp_wrapper.o')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(wrapper_compile.returncode, 0, wrapper_compile.stderr)
 
             # Verify frontend debounce invalidates in-flight sdkSeq to prevent stale copy re-enable
             app_js = Path('web/app.js').read_text(encoding='utf-8')

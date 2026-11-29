@@ -1103,9 +1103,9 @@ def _render_build_stamp_c() -> str:
  * in an incremental build lets stale frames pass fingerprint validation!
  *
  * - Keil MDK: Right-click axon_build_stamp.c -> Options for File -> check "Always Build".
- * - CMake (Ninja / Make / VS): Use add_custom_command(OUTPUT axon_stamp.force axon_stamp.h ...)
- *   with OBJECT_DEPENDS and -DAXON_BUILD_STAMP_HEADER="axon_stamp.h" (do NOT use PRE_BUILD,
- *   which runs as PRE_LINK after compilation on Ninja/Make!).
+ * - CMake (Ninja / Make / VS): Use add_custom_command(OUTPUT axon_stamp.force axon_build_stamp_gen.c ...)
+ *   and pass axon_build_stamp_gen.c to target_sources() instead of static axon_build_stamp.c
+ *   (do NOT use PRE_BUILD, which runs as PRE_LINK on Ninja/Make, and avoid OBJECT_DEPENDS on VS).
  * - Makefile / ARM-GCC: Make axon_build_stamp.o depend on a .PHONY FORCE target or pass -DAXON_BUILD_STAMP.
  * - IAR EWARM: Delete axon_build_stamp.o in Pre-build command line before each build.
  */
@@ -1156,6 +1156,21 @@ if (tx_len > 0U) {
         if cfg['port'] == 'custom'
         else '`axon_config.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c`'
     )
+    cmake_snippet = r'''     ```cmake
+     # gen_axon_stamp.cmake:
+     #   string(TIMESTAMP _ts "%Y-%m-%d %H:%M:%S" UTC)
+     #   string(RANDOM LENGTH 6 _rnd)
+     #   file(WRITE "${STAMP_OUT}" "#define AXON_BUILD_STAMP \"${_ts} ${_rnd}\"\n#include \"axon_build_stamp.c\"\n")
+     set(AXON_STAMP_C "${CMAKE_CURRENT_BINARY_DIR}/axon_build_stamp_gen.c")
+     add_custom_command(
+         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/axon_stamp.force" "${AXON_STAMP_C}"
+         COMMAND ${CMAKE_COMMAND} "-DSTAMP_OUT=${AXON_STAMP_C}" -P "${CMAKE_CURRENT_SOURCE_DIR}/gen_axon_stamp.cmake"
+         COMMENT "Refreshing Axon build stamp"
+     )
+     # 用生成的 ${AXON_STAMP_C} 替代静态 axon/axon_build_stamp.c 加入目标（并确保 axon/ 在 include 目录中）
+     target_sources(your_firmware PRIVATE "${AXON_STAMP_C}")
+     target_include_directories(your_firmware PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/axon")
+     ```'''
     return f'''# Axon C99 固件接入库
 
 - **当前配置模式**：{PORT_LABELS[cfg['port']]}
@@ -1174,23 +1189,8 @@ if (tx_len > 0U) {
 2. **关键（防增量构建沿用旧指纹）**：每次重新链接固件都必须重新编译 `axon_build_stamp.c`，否则复用旧 `axon_build_stamp.o` 会导致变量地址已变化但指纹不变、旧配置帧仍通过校验：
    - **Keil MDK**：右键 `axon_build_stamp.c` → *Options for File* → 勾选 **Always Build**。
    - **Makefile / ARM-GCC**：让 `axon_build_stamp.o` 依赖 `.PHONY`（`FORCE`），或每次链接传入 `-DAXON_BUILD_STAMP="\\"$(BUILD_ID)\\""`。
-   - **CMake / Ninja / Make / VS**：**切勿使用 `add_custom_command(... PRE_BUILD)`**（Ninja 与 Makefile 会把 `PRE_BUILD` 当作 `PRE_LINK`，在源文件编译**之后**才执行，导致复用旧 `axon_build_stamp.o`）。请改用“永不存在的 sentinel 输出 + 生成头文件”确保编译前强制刷新：
-     ```cmake
-     # gen_axon_stamp.cmake:
-     #   string(TIMESTAMP _ts "%Y-%m-%d %H:%M:%S" UTC)
-     #   file(WRITE "${{STAMP_OUT}}" "#define AXON_BUILD_STAMP \"${{_ts}}\"\n")
-     set(AXON_STAMP_H "${{CMAKE_CURRENT_BINARY_DIR}}/axon_stamp.h")
-     add_custom_command(
-         OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/axon_stamp.force" "${{AXON_STAMP_H}}"
-         COMMAND ${{CMAKE_COMMAND}} -DSTAMP_OUT=${{AXON_STAMP_H}} -P ${{CMAKE_CURRENT_SOURCE_DIR}}/gen_axon_stamp.cmake
-         COMMENT "Refreshing Axon build stamp"
-     )
-     set_source_files_properties(axon/axon_build_stamp.c PROPERTIES
-         OBJECT_DEPENDS "${{AXON_STAMP_H}}"
-         COMPILE_DEFINITIONS "AXON_BUILD_STAMP_HEADER=\"axon_stamp.h\""
-     )
-     target_include_directories(your_firmware PRIVATE "${{CMAKE_CURRENT_BINARY_DIR}}")
-     ```
+   - **CMake（Ninja / Make / Visual Studio 通用）**：**切勿使用 `add_custom_command(... PRE_BUILD)`**（Ninja/Make 将其作为 `PRE_LINK` 在编译后执行），也不要依赖仅 Makefile/Ninja 支持的 `OBJECT_DEPENDS`。请用“永不存在的 sentinel 输出 + 生成包装源文件 `axon_build_stamp_gen.c`”替代静态 `axon_build_stamp.c` 加入目标：
+{cmake_snippet}
    - **IAR EWARM**：在 *Pre-build command line* 删除旧 `axon_build_stamp.o`。{custom_note}
 
 ## 3. 接入示例
