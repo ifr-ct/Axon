@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import base64
 from pathlib import Path
 import os
 import subprocess
@@ -8,6 +9,7 @@ import threading
 from .parser import demo, parse_firmware
 from .onboarding import generate_prompt
 from .protocol import ChannelSlot, RAM_RANGES, in_ram
+from .sdk_generator import build_sdk_zip, export_sdk_directory, generate_sdk_files, validate_sdk_options
 from .storage import (LEGACY_WORKSPACE_SUFFIX, WORKSPACE_SUFFIX, Storage, default_workspace,
                       relative_firmware_path)
 from .transports import ProxyConfig, SerialConfig, TCPClientConfig, TransportManager, list_serial_ports
@@ -396,6 +398,17 @@ class Bridge:
                                    save_error=self.save_error, recent=self.app_state['recent_workspaces'],
                                    native_dialog=bool(self.window)))
 
+    def _sdk_sync_ram(self, normalized_options, data):
+        if data.get('sync_workspace_ram'):
+            ranges = [[r['start'], r['end']] for r in normalized_options['ram_regions']]
+            self.settings = self.validate_settings({
+                'header': self.settings['header'],
+                'max_channels': self.settings['max_channels'],
+                'ranges': ranges,
+            })
+            self.firmware_revision += 1
+            self.persist()
+
     def call(self, action, data=None):
         with self.lock:
             try:
@@ -404,6 +417,35 @@ class Bridge:
                     return {'prompt': generate_prompt(data.get('kind', 'firmware'), self.snapshot(),
                                                      project=data.get('project', ''), mcu=data.get('mcu', ''),
                                                      link=data.get('link', ''), include_context=data.get('include_context', True))}
+                if action == 'sdk_generate':
+                    payload_data = data or {}
+                    normalized = validate_sdk_options(payload_data, self.settings)
+                    files = generate_sdk_files(normalized, self.settings)
+                    self._sdk_sync_ram(normalized, payload_data)
+                    return {'files': files, 'options': normalized}
+                if action == 'sdk_export_zip':
+                    payload_data = data or {}
+                    normalized = validate_sdk_options(payload_data, self.settings)
+                    files = generate_sdk_files(normalized, self.settings)
+                    self._sdk_sync_ram(normalized, payload_data)
+                    return {'filename': 'axon_firmware_sdk.zip',
+                            'data_base64': base64.b64encode(build_sdk_zip(files)).decode('ascii')}
+                if action == 'sdk_export_dir':
+                    payload_data = data or {}
+                    normalized = validate_sdk_options(payload_data, self.settings)
+                    files = generate_sdk_files(normalized, self.settings)
+                    directory = str(payload_data.get('directory', '')).strip()
+                    if not directory:
+                        if not self.window:
+                            raise ValueError('浏览器模式下请输入本地导出目录路径，或改用“下载 ZIP”。')
+                        import webview
+                        result = self.window.create_file_dialog(webview.FileDialog.FOLDER)
+                        directory = result[0] if isinstance(result, (tuple, list)) and result else (result or '')
+                        if not directory:
+                            return {'cancelled': True}
+                    out_dir = export_sdk_directory(files, directory)
+                    self._sdk_sync_ram(normalized, payload_data)
+                    return {'exported_dir': str(out_dir), 'file_count': len(files), 'files': sorted(files.keys())}
                 if action == 'serial_ports':
                     return {'ports': list_serial_ports()}
                 payload_data = data or {}

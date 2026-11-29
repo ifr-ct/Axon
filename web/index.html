@@ -36,7 +36,7 @@
             <path d="M71 19.2V12.8A6 6 0 0 1 83 12.8V19.2" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
           </svg>
         </span>
-        <button id="open-integration" class="integration-entry" title="生成可复制给 AI 编程助手的项目接入提示词"><i data-icon="file"></i>项目接入助手</button>
+        <button id="open-integration" class="integration-entry" title="生成可嵌入工程的 C99 固件接入库，并查看协议与易错点说明"><i data-icon="file"></i>固件接入库</button>
       </div>
       <div class="top-status"><button id="change-alert" class="icon-btn" title="固件文件未变更" aria-label="固件更新状态"><i data-icon="bell"></i><span class="dot hidden"></span></button><span id="firmware-pill" class="pill"><b class="status-dot gray"></b>No firmware</span><button id="theme-toggle" class="icon-btn" title="切换浅色模式" aria-label="切换浅色模式"><i data-icon="sun"></i></button><div class="workspace-switcher"><button id="workspace-toggle" class="workspace-toggle" aria-haspopup="true" aria-expanded="false"><b id="workspace-save-dot" class="status-dot"></b><span id="workspace-name">默认工作区</span><span class="workspace-chevron">⌄</span></button><div id="workspace-menu" class="workspace-menu hidden"><div class="workspace-menu-heading"><span>WORKSPACE</span><span id="workspace-save-label">已保存</span></div><div id="workspace-location" class="workspace-location"></div><div id="workspace-save-error" class="error-text"></div><button data-workspace-action="new">＋ 新建工作区…</button><button data-workspace-action="open">↗ 打开 .axon…</button><button data-workspace-action="save_as">另存为…</button><button data-workspace-action="save">立即保存</button><button data-workspace-action="reveal">在资源管理器中定位</button><div class="workspace-menu-heading recent-heading">RECENT WORKSPACES</div><div id="recent-workspaces"></div></div></div></div>
     </header>
@@ -74,18 +74,86 @@
   <dialog id="workspace-dialog"><form id="workspace-form"><h2 id="workspace-dialog-title">打开工作区</h2><label id="workspace-name-label">工作区名称<input id="new-workspace-name" maxlength="120" placeholder="例如：WheelLeg 调试"></label><label>工作区文件路径<input id="workspace-file-path" required placeholder="D:\Projects\WheelLeg\debug.axon"></label><p class="muted tiny">工作区使用 UTF-8 JSON；优先保存为 .axon，旧版 .tmws 可打开。</p><div class="dialog-actions"><button id="cancel-workspace" type="button" class="text-btn">取消</button><button class="button" type="submit">确定</button></div></form></dialog>
   <dialog id="reparse-dialog" class="update-dialog"><div class="update-dialog-head"><span class="update-icon"><i data-icon="reload"></i></span><div><div class="eyebrow">FIRMWARE UPDATE</div><h2>固件文件已更新</h2></div></div><p class="muted">检测到当前 <code>.axf</code> 的修改时间或大小已变化。请先确认该构建已经烧录到目标板，再更新；未烧录就更新可能导致地址和 fingerprint 与设备不一致。</p><div class="update-meta"><div><span>当前文件</span><strong id="reparse-file">—</strong></div><div><span>已解析 fingerprint</span><strong id="reparse-fingerprint">—</strong></div></div><p class="update-warning">选择“忽略本次更新”后，只有检测到新的文件变化才会再次弹出提示。</p><div class="dialog-actions"><button id="ignore-reparse" type="button" class="text-btn">忽略本次更新</button><button id="confirm-reparse" class="button">已烧录，更新</button></div></dialog>
   <dialog id="integration-dialog" aria-labelledby="integration-title">
-    <div class="integration-heading"><div><div class="eyebrow">PROJECT QUICK START</div><h2 id="integration-title">把接入需求，交给你的 AI 助手。</h2><p>选择场景 → 生成提示词 → 复制到已打开客户工程的 AI 编程助手中。</p></div><button id="close-integration" class="icon-btn" aria-label="关闭项目接入助手">×</button></div>
-    <div class="integration-grid">
-      <section class="integration-options" aria-label="接入提示词选项">
-        <div class="prompt-templates" aria-label="选择接入场景"><button data-prompt-kind="firmware" class="selected" aria-pressed="true"><strong>01 / 固件接入</strong><span>配置帧接收、校验与通道切换</span></button><button data-prompt-kind="symbols" aria-pressed="false"><strong>02 / 符号与指纹</strong><span>构建配置、RAM 变量与固件标识</span></button><button data-prompt-kind="verification" aria-pressed="false"><strong>03 / 联调验收</strong><span>测试向量、边界检查与硬件验收</span></button></div>
-        <label>项目补充（可选）<textarea id="integration-project" rows="2" maxlength="1000" placeholder="例如：Keil + STM32H7，现有 FreeRTOS 工程"></textarea></label>
-        <label>MCU / 工具链（可选）<input id="integration-mcu" maxlength="1000" placeholder="交给 AI 从工程中确认，或填写型号"></label>
-        <label>计划使用的链路<select id="integration-link"><option value="">由 AI 从工程确认</option><option>UART / 串口</option><option>USB CDC</option><option>TCP</option><option>其他已有通信链路</option></select></label>
-        <label class="integration-context"><input id="integration-context" type="checkbox" checked><span>附带工作区名称、固件标识、RAM 候选区间与通道样例<small>有效样例含变量路径和 RAM 地址；RAM 候选区间仅供对照，提示词要求从链接脚本重新推导。</small></span></label>
-        <p class="integration-note">提示词在本地生成；复制后由你选择粘贴到哪个 AI。提示词会先要求勘察 MCU/RTOS/链路/RAM，并从实际链接脚本推导白名单。Axon V1 支持串口/TCP Client 发送与 127.0.0.1:9000 本机代理；UDP 仍为预留。</p>
-      </section>
-      <section class="integration-preview"><div class="section-heading"><h3>提示词预览</h3><span id="integration-length" class="tiny muted">尚未生成</span></div><textarea id="integration-output" readonly spellcheck="false" aria-label="项目接入提示词" placeholder="提示词将包含当前协议参数、类型枚举与需要完成的工程任务。"></textarea><div id="integration-status" role="status" class="tiny muted">生成内容固定于本次工作区快照；配置变化后请重新生成。</div><div class="integration-actions"><button id="generate-integration" class="text-btn">生成 / 刷新提示词</button><button id="copy-integration" class="button" disabled>复制提示词 <i data-icon="copy"></i></button></div></section>
+    <div class="integration-heading">
+      <div>
+        <div class="eyebrow">FIRMWARE SDK GENERATOR</div>
+        <h2 id="integration-title">生成嵌入式接入库，直连工程。</h2>
+        <p>自主指定 MCU RAM 白名单与运行环境，一键导出 C99 源码（裸机 / FreeRTOS / 私有协议库均可适配）。</p>
+      </div>
+      <button id="close-integration" class="icon-btn" aria-label="关闭固件接入库">×</button>
     </div>
+    <div class="sdk-tabs" role="tablist" aria-label="接入库视图">
+      <button type="button" class="selected" data-sdk-tab="generator" role="tab" aria-selected="true">01 / 固件接入库生成器</button>
+      <button type="button" data-sdk-tab="guide" role="tab" aria-selected="false">02 / 协议与易错点说明</button>
+    </div>
+    <section id="sdk-panel-generator" class="sdk-panel">
+      <div class="sdk-grid">
+        <div class="sdk-options">
+          <div class="sdk-block-label">运行环境（临界区适配）</div>
+          <div class="sdk-port-group" role="radiogroup" aria-label="运行环境">
+            <button type="button" class="selected" data-sdk-port="bare_metal" aria-pressed="true"><strong>裸机</strong><span>PRIMASK</span></button>
+            <button type="button" data-sdk-port="freertos" aria-pressed="false"><strong>FreeRTOS</strong><span>Critical</span></button>
+            <button type="button" class="sdk-port-custom" data-sdk-port="custom" aria-pressed="false"><strong>自定义</strong><span>RTOS 宏</span></button>
+          </div>
+          <div class="sdk-ram-head">
+            <span class="sdk-block-label">MCU RAM 白名单（起始包含 / 结束不包含）</span>
+            <div class="sdk-ram-tools">
+              <button type="button" id="sdk-ram-reload" class="text-btn">载入工作区</button>
+              <button type="button" id="sdk-ram-add" class="text-btn">＋ 添加区域</button>
+            </div>
+          </div>
+          <div id="sdk-ram-list" class="sdk-ram-list"></div>
+          <label class="sdk-check"><input id="sdk-sync-ram" type="checkbox"><span>生成或导出时同步更新当前工作区 RAM 白名单</span></label>
+          <p class="sdk-warn-note">请对照芯片参考手册与实际链接脚本（<code>.sct</code> / <code>.ld</code> / <code>.map</code>）核对起止地址；越界与跨段访问会在解引用前被库拒绝。</p>
+          <div id="sdk-protocol-summary" class="sdk-protocol-pill">帧头 AA55 · 最大 12 通道 · CRC-16/MODBUS</div>
+          <div class="sdk-inline-fields">
+            <label>帧间超时 (ms)<input id="sdk-timeout" type="number" min="50" max="10000" step="10" value="500"></label>
+            <label>RingBuffer (B)<select id="sdk-ring"><option value="128">128</option><option value="256" selected>256</option><option value="512">512</option><option value="1024">1024</option><option value="2048">2048</option></select></label>
+          </div>
+          <div class="sdk-flags">
+            <label class="sdk-check"><input id="sdk-justfloat" type="checkbox" checked><span>附带 VOFA+ JustFloat 上行打包辅助 (<code>axon_pack_justfloat</code>)</span></label>
+            <label class="sdk-check"><input id="sdk-cmd-reset" type="checkbox"><span>启用 Cmd=0x00 恢复默认遥测源（可选扩展）</span></label>
+            <label class="sdk-check"><input id="sdk-allow-zero-fp" type="checkbox"><span>联调允许 Fingerprint=0 跳过构建指纹校验</span></label>
+            <label class="sdk-check"><input id="sdk-strict-align" type="checkbox"><span>强制自然对齐检查（16/32 位地址整除对齐）</span></label>
+          </div>
+        </div>
+        <div class="sdk-preview">
+          <div class="sdk-file-bar">
+            <div class="sdk-file-tabs" role="tablist" aria-label="生成文件预览">
+              <button type="button" class="selected" data-sdk-file="axon_config.h">axon_config.h</button>
+              <button type="button" data-sdk-file="axon_telemetry.h">axon_telemetry.h</button>
+              <button type="button" data-sdk-file="axon_telemetry.c">axon_telemetry.c</button>
+              <button type="button" data-sdk-file="axon_build_stamp.c">axon_build_stamp.c</button>
+              <button type="button" data-sdk-file="README_AXON.md">README_AXON.md</button>
+            </div>
+            <span id="sdk-file-meta" class="tiny muted">—</span>
+          </div>
+          <textarea id="sdk-output" readonly spellcheck="false" aria-label="C99 固件库预览"></textarea>
+          <div id="sdk-status" role="status" class="tiny muted">正在准备代码预览…</div>
+          <div class="integration-actions">
+            <button type="button" id="sdk-copy-file" class="text-btn">复制当前文件 <i data-icon="copy"></i></button>
+            <div class="sdk-export-group">
+              <button type="button" id="sdk-download-zip" class="text-btn">下载 ZIP</button>
+              <button type="button" id="sdk-export-dir" class="button">导出到文件夹… ↗</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="sdk-panel-guide" class="sdk-panel hidden">
+      <div id="sdk-guide-content" class="sdk-guide-grid"></div>
+    </section>
+  </dialog>
+  <dialog id="sdk-dir-dialog">
+    <form id="sdk-dir-form">
+      <h2>导出固件接入库到文件夹</h2>
+      <p class="muted tiny">将在指定目录下生成 <code>axon/</code> 子目录并原子写入全部 5 个接入文件。</p>
+      <label>目标文件夹路径<input id="sdk-dir-path" required placeholder="D:\Projects\WheelLeg\Core"></label>
+      <div class="dialog-actions">
+        <button id="cancel-sdk-dir" type="button" class="text-btn">取消</button>
+        <button class="button" type="submit">确认导出</button>
+      </div>
+    </form>
   </dialog>
   <script src="/app.js"></script>
 </body>

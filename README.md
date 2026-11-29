@@ -30,7 +30,7 @@ Python + pyelftools + pywebview + pyserial 后端配合本地 HTML/CSS/JavaScrip
 | 多项目 | `.axon` 工作区（兼容读取旧 `.tmws`）、500ms 自动保存、启动恢复及最近 5 个工作区 |
 | 桌面分发 | Windows x64 单文件 `Axon.exe`，无控制台，无需预装 Python |
 | 示例模式 | 无固件文件即可体验 16 个示例符号与模拟发送日志 |
-| 项目接入助手 | 离线生成固件接入、符号/指纹准备和联调验收提示词，一键复制给客户的 AI 编程助手 |
+| 固件接入库 | 直接生成裸机 / FreeRTOS / 自定义 RTOS 的 C99 源码库（含用户指定 RAM 白名单与协议易错点说明） |
 
 ## 获取源码
 
@@ -47,8 +47,9 @@ cd Axon
 main.py                       pywebview 窗口 / 回环 HTTP 服务
 start.bat                     Windows 一键安装依赖并启动
 telemetry/
-  parser.py                   后台 ELF/DWARF 解析 + 示例数据
+  parser.py                   后台 ELF/DWARF 解析（含 SHA-256 磁盘缓存）+ 示例数据
   onboarding.py               项目接入提示词模板与当前协议快照
+  sdk_generator.py            嵌入式 C99 固件接入库生成器（裸机 / FreeRTOS / ZIP & 目录导出）
   protocol.py                 ChannelSlot、CRC16、纯函数编解码
   bridge.py                   UI 动作、后台任务、刷新提示与路径重绑定
   storage.py                  app_state.json / .axon 校验与原子替换写入
@@ -166,15 +167,17 @@ python -m venv .venv
 
 `writable_ram_ranges` 是为 V2 受控在线写入预留的可选字段，默认空；它与只读 `mcu_ram_ranges` 物理分离，当前不参与帧生成或发送。
 
-## AI 项目接入助手
+## 固件接入库与协议说明
 
-点击顶部“项目接入助手”，选择 **固件接入 / 符号与指纹 / 联调验收**，可补充项目背景、MCU/工具链和计划链路，点击“生成 / 刷新提示词”后预览、一键复制。将提示词粘贴到已打开客户嵌入式工程的 AI 编程助手，指导其依据工程事实完成接入并给出构建和验证步骤。
+点击顶部“固件接入库”打开两页式集成工作台：
 
-提示词从当前工作区读取帧头、最大通道数和 RAM 候选区间，并内置固定的协议字段顺序、Cmd/CRC/Type 约束、build stamp 指纹规则、项目勘察表和链接脚本推导 RAM 白名单的要求。提示词明确要求先输出 MCU/RTOS/链路/RAM 事实表并等待确认，未确认前不得实施地址直读；无法确认 RAM 时转入固定通道表等安全回退。
-
-勾选“附带工作区名称、固件标识、RAM 候选区间与通道样例”时会附带符号路径、RAM 候选区间及有效帧中的 RAM 地址；取消勾选可去除这些项目快照，当前协议设置仍保留。RAM 候选区间只用于对照，提示词仍要求从实际链接脚本和 `.map` 重新推导。
-
-该功能完全在本地生成文本，无需 API Key，不自动调用 AI 或上传工程，也不直接修改客户工程。Demo 不提供硬件帧样例，固件解析中或文件已更新时不附带旧帧。预览固定于生成时的快照，协议或固件变化后需要重新生成。V1 已支持本机串口、TCP Client 发送以及 `127.0.0.1:9000` 本机代理；UDP 转发和遥测上行格式仍需独立实现或确认，模板会明确这些边界。
+1. **01 / 固件接入库生成器**：
+   - **运行环境适配**：选择 **裸机（PRIMASK 保存/恢复）**、**FreeRTOS（`taskENTER_CRITICAL`）** 或 **自定义临界区宏**，零动态分配（无 `malloc`）、零外设/HAL 依赖，兼容 Keil AC5/AC6、ARM-GCC、IAR 及 C++。
+   - **自主指定 MCU RAM 白名单**：默认载入当前工作区区间，支持自由增删与备注名称；需对照芯片参考手册和实际链接脚本（`.sct` / `.ld` / `.map`）核对起止地址，勾选后可同步回写工作区白名单。
+   - **导出 5 个文件**：`axon_config.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c`（在 Keil 仅需对此文件勾选 *Always Build*）与 `README_AXON.md`，支持单文件复制、直接导出到工程目录或下载 ZIP。
+   - **私有串口协议库适配**：除 `axon_rx_push` + `axon_poll` 流式接收外，库内提供整帧直通入口 `axon_apply_frame()`（复用工程自有拆包器）与 `axon_sample_floats()` / `axon_snapshot_slots()`（独立浮点数组输出，可直接传入私有发送库并规避 Plotter 指针去重）。
+2. **02 / 协议与易错点说明**：
+   - 实时汇总当前工作区的帧头/通道上限、CRC16 测试向量、RAM 半开区间与溢出保护、Keil `Always Build` 指纹规则、ISR/临界区边界及私有协议库集成示例。
 
 ## 线协议
 

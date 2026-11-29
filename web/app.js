@@ -566,69 +566,270 @@ $('#workspace-form').onsubmit = async (event) => {
   }
 };
 
-let integrationKind = 'firmware';
-let integrationRevision = 0;
-let generatedRevision = -1;
-let integrationBusy = false;
+let sdkTab = 'generator';
+let sdkPort = 'bare_metal';
+let sdkFile = 'axon_config.h';
+let sdkFiles = {};
+let sdkRegions = [];
+let sdkRefreshTimer = null;
+let sdkSeq = 0;
 
-function markIntegrationChanged() {
-  integrationRevision += 1;
-  $('#copy-integration').disabled = true;
-  $('#integration-status').textContent = '选项已变化，请生成 / 刷新提示词。';
+function parseSdkAddr(text) {
+  const cleaned = String(text || '').trim();
+  if (!/^(0x[\da-f]+|\d+)$/i.test(cleaned)) return NaN;
+  const val = Number(cleaned);
+  return Number.isInteger(val) && val >= 0 && val <= 0x100000000 ? val : NaN;
 }
 
-async function refreshIntegrationPrompt() {
-  if (integrationBusy) return;
-  const revision = integrationRevision;
-  integrationBusy = true;
-  $('#generate-integration').disabled = true;
-  $('#copy-integration').disabled = true;
-  $('#integration-status').textContent = '正在读取当前协议与工作区快照…';
+function formatSdkSpan(start, end) {
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return '无效';
+  const bytes = end - start;
+  if (bytes >= 1048576 && bytes % 1048576 === 0) return `${bytes / 1048576} MB`;
+  if (bytes >= 1024 && bytes % 1024 === 0) return `${bytes / 1024} KB`;
+  return `${bytes} B`;
+}
+
+function loadSdkRegionsFromWorkspace() {
+  const ranges = state?.settings?.ranges || [[0x20000000, 0x20020000]];
+  sdkRegions = ranges.map(([start, end], index) => ({
+    name: `RAM_${index}`,
+    startText: address(start),
+    endText: end === 0x100000000 ? '0x100000000' : address(end),
+  }));
+}
+
+function renderSdkRamRows() {
+  const list = $('#sdk-ram-list');
+  list.innerHTML = sdkRegions.map((row, idx) => {
+    const s = parseSdkAddr(row.startText);
+    const e = parseSdkAddr(row.endText);
+    const span = formatSdkSpan(s, e);
+    const validStart = !Number.isNaN(s) && (Number.isNaN(e) || s < e);
+    const validEnd = !Number.isNaN(e) && (Number.isNaN(s) || s < e);
+    return `<div class="sdk-ram-row" data-ram-index="${idx}"><input class="sdk-ram-name" data-ram-field="name" value="${esc(row.name)}" placeholder="RAM_${idx}" maxlength="40"><input class="${validStart ? '' : 'invalid'}" data-ram-field="startText" value="${esc(row.startText)}" placeholder="0x20000000"><input class="${validEnd ? '' : 'invalid'}" data-ram-field="endText" value="${esc(row.endText)}" placeholder="0x20020000"><span class="sdk-ram-size">${span}</span><button type="button" class="sdk-ram-del" data-ram-remove="${idx}" aria-label="删除 RAM 区域" ${sdkRegions.length <= 1 ? 'disabled' : ''}>×</button></div>`;
+  }).join('');
+}
+
+function collectSdkPayload(includeSync = false) {
+  const ram_regions = sdkRegions.map((row, idx) => {
+    const start = parseSdkAddr(row.startText);
+    const end = parseSdkAddr(row.endText);
+    if (Number.isNaN(start) || Number.isNaN(end) || start >= end) {
+      throw new Error(`第 ${idx + 1} 行 RAM 区间无效，需满足 0 <= start < end <= 0x100000000。`);
+    }
+    return { name: row.name.trim() || `RAM_${idx}`, start, end };
+  });
+  const timeout = Number($('#sdk-timeout').value);
+  if (!Number.isInteger(timeout) || timeout < 50 || timeout > 10000) {
+    throw new Error('帧间超时需为 50–10000 ms 的整数。');
+  }
+  return {
+    port: sdkPort,
+    header: state?.settings?.header || 'AA55',
+    max_channels: Number(state?.settings?.max_channels || 12),
+    ram_regions,
+    frame_timeout_ms: timeout,
+    rx_ring_size: Number($('#sdk-ring').value),
+    include_justfloat: $('#sdk-justfloat').checked,
+    enable_cmd_reset: $('#sdk-cmd-reset').checked,
+    allow_zero_fingerprint: $('#sdk-allow-zero-fp').checked,
+    strict_alignment: $('#sdk-strict-align').checked,
+    sync_workspace_ram: includeSync && $('#sdk-sync-ram').checked,
+  };
+}
+
+function showSdkFile(filename) {
+  sdkFile = filename;
+  document.querySelectorAll('[data-sdk-file]').forEach((btn) => {
+    btn.classList.toggle('selected', btn.dataset.sdkFile === filename);
+  });
+  const content = sdkFiles[filename] || '';
+  $('#sdk-output').value = content;
+  $('#sdk-output').scrollTop = 0;
+  const lines = content ? content.split('\n').length : 0;
+  $('#sdk-file-meta').textContent = content ? `${lines} 行 · ${content.length.toLocaleString()} 字符` : '—';
+}
+
+function setSdkStatus(message, isError = false) {
+  const el = $('#sdk-status');
+  el.textContent = message;
+  el.classList.toggle('error', isError);
+}
+
+function setSdkExportEnabled(enabled) {
+  ['#sdk-copy-file', '#sdk-download-zip', '#sdk-export-dir'].forEach((sel) => { $(sel).disabled = !enabled; });
+}
+
+async function refreshSdkFiles(syncWorkspace = false) {
+  const seq = ++sdkSeq;
+  const header = state?.settings?.header || 'AA55';
+  const maxCh = Number(state?.settings?.max_channels || 12);
+  $('#sdk-protocol-summary').textContent = `帧头 0x${header} · 最大 ${maxCh} 通道 · CRC-16/MODBUS${maxCh > 12 ? '（注意：工作区超过协议契约 12 通道）' : ''}`;
+  let payload;
   try {
-    const result = await request('integration_prompt', {
-      kind: integrationKind, project: $('#integration-project').value,
-      mcu: $('#integration-mcu').value, link: $('#integration-link').value,
-      include_context: $('#integration-context').checked
-    });
-    if (revision !== integrationRevision) return;
-    $('#integration-output').value = result.prompt;
-    $('#integration-output').scrollTop = 0;
-    $('#integration-length').textContent = `${result.prompt.length.toLocaleString()} 字符`;
-    generatedRevision = revision;
-    $('#integration-status').textContent = '已在本地生成。请先预览，再复制到已打开客户工程的 AI 助手；配置变化后需刷新。';
+    payload = collectSdkPayload(syncWorkspace);
   } catch (error) {
-    generatedRevision = -1;
-    $('#integration-status').textContent = error.message;
-  } finally {
-    integrationBusy = false;
-    $('#generate-integration').disabled = false;
-    $('#copy-integration').disabled = generatedRevision !== integrationRevision;
+    setSdkExportEnabled(false);
+    setSdkStatus(error.message, true);
+    return;
+  }
+  setSdkStatus('正在生成 C99 接入库…');
+  try {
+    const result = await request('sdk_generate', payload);
+    if (seq !== sdkSeq) return;
+    sdkFiles = result.files || {};
+    showSdkFile(sdkFile in sdkFiles ? sdkFile : 'axon_config.h');
+    setSdkExportEnabled(true);
+    setSdkStatus('已生成 5 个 C99 接入文件，可直接复制或导出到嵌入式工程。');
+    if (payload.sync_workspace_ram) api('state', {}, true);
+  } catch (error) {
+    if (seq !== sdkSeq) return;
+    setSdkExportEnabled(false);
+    setSdkStatus(error.message, true);
   }
 }
 
+function scheduleSdkRefresh() {
+  clearTimeout(sdkRefreshTimer);
+  sdkRefreshTimer = setTimeout(() => refreshSdkFiles(false), 180);
+}
+
+function renderSdkGuide() {
+  const header = (state?.settings?.header || 'AA55').match(/../g)?.join(' ') || 'AA 55';
+  const maxCh = Number(state?.settings?.max_channels || 12);
+  const rangesText = (state?.settings?.ranges || []).map(([a, b]) => `[${address(a)}, ${b === 0x100000000 ? '0x100000000' : address(b)})`).join(' , ');
+  $('#sdk-guide-content').innerHTML = `
+    <article class="sdk-guide-card">
+      <h3>01 / 固定线协议与常见误区</h3>
+      <table class="sdk-guide-table">
+        <tr><th>偏移 / 字段</th><th>长度</th><th>当前值 / 约束</th></tr>
+        <tr><td>Header</td><td>2 B</td><td><code>${esc(header)}</code>（跟随工作区设置）</td></tr>
+        <tr><td>Cmd</td><td>1 B</td><td><code>0x01</code> 设置动态槽位（<code>0x00</code> 默认源恢复为可选扩展）</td></tr>
+        <tr><td>Fingerprint</td><td>4 B</td><td>uint32 LE（<code>g_telemetry_build_stamp</code> 的 CRC32）</td></tr>
+        <tr><td>Count N</td><td>1 B</td><td><code>1..${maxCh}</code>（<strong>N=0 非法</strong>，严禁当作清空命令）</td></tr>
+        <tr><td>Slots × N</td><td>5×N B</td><td><code>Addr u32 LE + Type u8</code>（总长 <code>10 + 5N</code> B）</td></tr>
+        <tr><td>CRC16</td><td>2 B LE</td><td>MODBUS（初值 <code>0xFFFF</code>，多项式 <code>0xA001</code>，<code>"123456789" → 0x4B37</code>）</td></tr>
+      </table>
+      <ul>
+        <li><strong>Type 0..6</strong>：<code>0:f32</code>, <code>1:i32</code>, <code>2:u32</code>, <code>3:i16</code>, <code>4:u16</code>, <code>5:i8</code>, <code>6:u8/bool</code>；<strong>严禁新增 type 7</strong>。</li>
+        <li>严禁 <code>*(uint32_t*)&buf[3]</code> 或 packed struct 强转读取，必须用显式小端按字节拼装。</li>
+      </ul>
+    </article>
+    <article class="sdk-guide-card">
+      <h3>02 / RAM 白名单与构建指纹易错点</h3>
+      <ul>
+        <li><strong>半开区间检查</strong>：<code>[start, end)</code> 必须包含整个变量宽度（<code>addr + width &lt;= end</code> 且防 32 位溢出）。当前工作区：<code>${esc(rangesText || '未设置')}</code>。</li>
+        <li><strong>以实际链接脚本为准</strong>：导出库前请核对 Keil <code>.sct</code> / GCC <code>.ld</code> / IAR <code>.icf</code> 与编译输出的 <code>.map</code>，不可套用其他型号 MCU 内存表。</li>
+        <li><strong>指纹只算 NUL 前字符串</strong>：<code>g_telemetry_build_stamp</code> 必须为 <code>extern "C"</code> 全局字符数组（非 4 字节整数），仅到首个 <code>'\\0'</code> 计算 CRC32（<code>0xEDB88320</code>）。</li>
+        <li><strong>Keil 关键设置</strong>：右键 <strong><code>axon_build_stamp.c</code></strong> → Options for File → 勾选 <strong>Always Build</strong>，否则增量编译后指纹不会随地址漂移更新。</li>
+      </ul>
+    </article>
+    <article class="sdk-guide-card">
+      <h3>03 / 裸机、FreeRTOS 与 Plotter 去重坑</h3>
+      <ul>
+        <li><strong>ISR 只喂 RingBuffer</strong>：UART DMA+IDLE / 中断回调只调 <code>axon_rx_push()</code>，解帧 <code>axon_poll()</code> 放主循环或任务。</li>
+        <li><strong>500ms 帧间超时</strong>：WiFi/串口分包可能产生间隔，超时自动丢弃半帧残包；孤立 <code>0xAA</code> 首字节会保留以防截断下一帧。</li>
+        <li><strong>重复地址去重坑</strong>：若两通道选同一变量，直接传指针给去重 Plotter 会丢通道。<code>axon_sample_floats()</code> 已先把值复制到独立 <code>float[]</code> 再返回。</li>
+        <li><strong>只读与原子切换</strong>：先全部写入 staging 表，全部校验通过再进临界区一次性替换活跃槽位；任何错误保留原配置。</li>
+      </ul>
+    </article>
+    <article class="sdk-guide-card">
+      <h3>04 / 已有私有串口协议库时如何适配</h3>
+      <ul>
+        <li><strong>已有私有拆包/路由器</strong>：无需再跑 RingBuffer，直接把切出的整帧传入 <code>axon_apply_frame(&g_axon, frame, len)</code> 完成校验与槽位切换。</li>
+        <li><strong>共用串口防冲突</strong>：在「协议设置」把帧头改掉避开私有帧头；私有路由器识别到 Axon 帧头时转发给 Axon 即可。</li>
+        <li><strong>复用私有发送库（如 <code>usart10_telemetry_runtime_send</code>）</strong>：直接把 <code>axon_sample_floats()</code> 输出数组传给私有发送函数；若需原始整数封包改用 <code>axon_snapshot_slots()</code>。</li>
+      </ul>
+      <pre class="sdk-code-snippet">float vals[AXON_MAX_CHANNELS];
+axon_poll(&amp;g_axon, now_ms); /* 若用私有拆包器则改调 axon_apply_frame() */
+size_t n = axon_sample_floats(&amp;g_axon, vals, AXON_MAX_CHANNELS);
+if (n &gt; 0U) my_private_telemetry_send(vals, (uint8_t)n);
+else my_default_telemetry_send();</pre>
+    </article>
+  `;
+}
+
+function setSdkTab(tab) {
+  sdkTab = tab;
+  document.querySelectorAll('[data-sdk-tab]').forEach((btn) => {
+    const active = btn.dataset.sdkTab === tab;
+    btn.classList.toggle('selected', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  $('#sdk-panel-generator').classList.toggle('hidden', tab !== 'generator');
+  $('#sdk-panel-guide').classList.toggle('hidden', tab !== 'guide');
+  if (tab === 'guide') renderSdkGuide();
+}
+
 $('#open-integration').onclick = () => {
+  loadSdkRegionsFromWorkspace();
+  renderSdkRamRows();
+  setSdkTab('generator');
   $('#integration-dialog').showModal();
-  markIntegrationChanged();
-  refreshIntegrationPrompt();
+  refreshSdkFiles(false);
 };
 $('#close-integration').onclick = () => $('#integration-dialog').close();
-document.querySelectorAll('[data-prompt-kind]').forEach((button) => {
-  button.onclick = () => {
-    integrationKind = button.dataset.promptKind;
-    document.querySelectorAll('[data-prompt-kind]').forEach((item) => {
-      item.classList.toggle('selected', item === button);
-      item.setAttribute('aria-pressed', String(item === button));
+
+document.querySelectorAll('[data-sdk-tab]').forEach((btn) => {
+  btn.onclick = () => setSdkTab(btn.dataset.sdkTab);
+});
+
+document.querySelectorAll('[data-sdk-port]').forEach((btn) => {
+  btn.onclick = () => {
+    sdkPort = btn.dataset.sdkPort;
+    document.querySelectorAll('[data-sdk-port]').forEach((item) => {
+      const active = item === btn;
+      item.classList.toggle('selected', active);
+      item.setAttribute('aria-pressed', String(active));
     });
-    markIntegrationChanged();
-    refreshIntegrationPrompt();
+    refreshSdkFiles(false);
   };
 });
-['#integration-project', '#integration-mcu', '#integration-link', '#integration-context'].forEach((selector) => {
-  $(selector).addEventListener('input', markIntegrationChanged);
+
+document.querySelectorAll('[data-sdk-file]').forEach((btn) => {
+  btn.onclick = () => showSdkFile(btn.dataset.sdkFile);
 });
-$('#generate-integration').onclick = refreshIntegrationPrompt;
-$('#copy-integration').onclick = async () => {
-  const preview = $('#integration-output');
+
+$('#sdk-ram-reload').onclick = () => {
+  loadSdkRegionsFromWorkspace();
+  renderSdkRamRows();
+  refreshSdkFiles(false);
+};
+$('#sdk-ram-add').onclick = () => {
+  sdkRegions.push({ name: `RAM_${sdkRegions.length}`, startText: '0x20000000', endText: '0x20010000' });
+  renderSdkRamRows();
+  refreshSdkFiles(false);
+};
+$('#sdk-ram-list').addEventListener('input', (event) => {
+  const rowEl = event.target.closest('[data-ram-index]');
+  if (!rowEl) return;
+  const idx = Number(rowEl.dataset.ramIndex);
+  const field = event.target.dataset.ramField;
+  if (!field || !sdkRegions[idx]) return;
+  sdkRegions[idx][field] = event.target.value;
+  const s = parseSdkAddr(sdkRegions[idx].startText);
+  const e = parseSdkAddr(sdkRegions[idx].endText);
+  rowEl.querySelector('.sdk-ram-size').textContent = formatSdkSpan(s, e);
+  const startInput = rowEl.querySelector('[data-ram-field="startText"]');
+  const endInput = rowEl.querySelector('[data-ram-field="endText"]');
+  startInput.classList.toggle('invalid', Number.isNaN(s) || (!Number.isNaN(e) && s >= e));
+  endInput.classList.toggle('invalid', Number.isNaN(e) || (!Number.isNaN(s) && s >= e));
+  scheduleSdkRefresh();
+});
+$('#sdk-ram-list').addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-ram-remove]');
+  if (!btn || sdkRegions.length <= 1) return;
+  sdkRegions.splice(Number(btn.dataset.ramRemove), 1);
+  renderSdkRamRows();
+  refreshSdkFiles(false);
+});
+$('#sdk-timeout').addEventListener('input', scheduleSdkRefresh);
+['#sdk-ring', '#sdk-justfloat', '#sdk-cmd-reset', '#sdk-allow-zero-fp', '#sdk-strict-align'].forEach((sel) => {
+  $(sel).addEventListener('change', () => refreshSdkFiles(false));
+});
+
+$('#sdk-copy-file').onclick = async () => {
+  const preview = $('#sdk-output');
   preview.focus();
   preview.select();
   try {
@@ -639,9 +840,68 @@ $('#copy-integration').onclick = async () => {
         new Promise((_, reject) => setTimeout(() => reject(new Error('Clipboard timeout')), 1500))
       ]);
     }
-    toast('已复制接入提示词，可粘贴到你的 AI 编程助手。');
+    toast(`已复制 ${sdkFile}`);
   } catch {
-    $('#integration-status').textContent = '剪贴板不可用，已选中全文，请按 Ctrl+C 复制。';
+    setSdkStatus('剪贴板不可用，已选中全文，请按 Ctrl+C 复制。', true);
+  }
+};
+
+$('#sdk-download-zip').onclick = async () => {
+  try {
+    const payload = collectSdkPayload(true);
+    const result = await request('sdk_export_zip', payload);
+    const bin = atob(result.data_base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = result.filename || 'axon_firmware_sdk.zip';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (payload.sync_workspace_ram) api('state', {}, true);
+    setSdkStatus(`已生成并下载 ${link.download}`);
+    toast('已下载固件接入库 ZIP');
+  } catch (error) {
+    setSdkStatus(error.message, true);
+  }
+};
+
+async function exportSdkToDirectory(directory = '') {
+  const payload = collectSdkPayload(true);
+  if (directory) payload.directory = directory;
+  const result = await request('sdk_export_dir', payload);
+  if (result.cancelled) return;
+  if (payload.sync_workspace_ram) api('state', {}, true);
+  setSdkStatus(`已导出 ${result.file_count} 个文件至 ${result.exported_dir}`);
+  toast(`已导出到 ${result.exported_dir}`);
+}
+
+$('#sdk-export-dir').onclick = async () => {
+  try {
+    if (!state?.workspace?.native_dialog) {
+      collectSdkPayload(true);
+      $('#sdk-dir-dialog').showModal();
+      $('#sdk-dir-path').focus();
+      return;
+    }
+    await exportSdkToDirectory();
+  } catch (error) {
+    setSdkStatus(error.message, true);
+  }
+};
+
+$('#cancel-sdk-dir').onclick = () => $('#sdk-dir-dialog').close();
+$('#sdk-dir-form').onsubmit = async (event) => {
+  event.preventDefault();
+  try {
+    await exportSdkToDirectory($('#sdk-dir-path').value.trim());
+    $('#sdk-dir-dialog').close();
+  } catch (error) {
+    setSdkStatus(error.message, true);
+    toast(error.message);
   }
 };
 api('state');
