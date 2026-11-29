@@ -1,8 +1,11 @@
 import json
 from pathlib import Path
+import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zlib
 
 from telemetry.bridge import Bridge
@@ -187,6 +190,87 @@ class ParserTests(unittest.TestCase):
                 if bridge.future:
                     bridge.future.result(timeout=5)
                 self.assertFalse(bridge.call('state')['changed'])
+            finally:
+                bridge.close()
+
+    def test_parser_disk_cache_hits_and_invalidates_on_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'fixture.axf'
+            cache_dir = root / 'cache'
+            build_elf(path)
+            first = parse_firmware(path, cache_dir=cache_dir)
+            cache_files = list(cache_dir.glob('v*_*.json'))
+            self.assertEqual(len(cache_files), 1)
+            with patch('elftools.elf.elffile.ELFFile', side_effect=AssertionError('should hit disk cache')):
+                second = parse_firmware(path, cache_dir=cache_dir)
+            self.assertEqual(second, first)
+
+            # Corrupt cache should gracefully fall back to full parse.
+            cache_files[0].write_text('{bad json', encoding='utf-8')
+            recovered = parse_firmware(path, cache_dir=cache_dir)
+            self.assertEqual(recovered['symbols'], first['symbols'])
+
+            # Modified firmware content creates a fresh cache entry instead of serving stale symbols.
+            path.write_bytes(path.read_bytes() + b'extra')
+            third = parse_firmware(path, cache_dir=cache_dir)
+            self.assertEqual(third['fingerprint'], first['fingerprint'])
+            self.assertEqual(len(list(cache_dir.glob('v*_*.json'))), 2)
+
+    def test_state_poll_skips_unchanged_symbols_and_bumps_revision_on_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = Bridge(Storage(Path(directory) / 'settings.json'))
+            try:
+                full = bridge.call('demo')
+                rev = full['firmware']['revision']
+                self.assertIn('symbols', full['firmware'])
+
+                polled = bridge.call('state', {'firmware_revision': rev})
+                self.assertTrue(polled['firmware']['symbols_unchanged'])
+                self.assertEqual(polled['firmware']['revision'], rev)
+                self.assertNotIn('symbols', polled['firmware'])
+
+                updated = bridge.call('settings', {
+                    'header': 'AA55',
+                    'max_channels': 12,
+                    'ranges': [[0x20000000, 0x20020000]],
+                })
+                self.assertGreater(updated['firmware']['revision'], rev)
+                self.assertIn('symbols', updated['firmware'])
+
+                stale_poll = bridge.call('state', {'firmware_revision': rev})
+                self.assertIn('symbols', stale_poll['firmware'])
+                self.assertNotIn('symbols_unchanged', stale_poll['firmware'])
+            finally:
+                bridge.close()
+
+    def test_switching_axf_in_same_workspace_updates_firmware_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_path = root / 'Wheelleg_V2.0.axf'
+            second_path = root / 'Wheelleg_V2.0_Gimbal.axf'
+            build_elf(first_path)
+            build_elf(second_path)
+            bridge = Bridge(Storage(root / 'settings.json'))
+            try:
+                bridge.call('load', {'path': str(first_path)})
+                if bridge.future:
+                    bridge.future.result(timeout=5)
+                loaded_first = bridge.call('state')
+                self.assertEqual(loaded_first['workspace']['firmware_path'], str(first_path.resolve()))
+                self.assertIsNone(loaded_first['workspace']['loading_firmware_path'])
+
+                fake_webview = SimpleNamespace(FileDialog=SimpleNamespace(OPEN=10))
+                bridge.window = SimpleNamespace(create_file_dialog=lambda *_, **__: [str(second_path)])
+                with patch.dict(sys.modules, {'webview': fake_webview}):
+                    browsing = bridge.call('browse')
+                if browsing['loading']:
+                    self.assertEqual(browsing['workspace']['loading_firmware_path'], str(second_path.resolve()))
+                if bridge.future:
+                    bridge.future.result(timeout=5)
+                loaded_second = bridge.call('state')
+                self.assertEqual(loaded_second['workspace']['firmware_path'], str(second_path.resolve()))
+                self.assertIsNone(loaded_second['workspace']['loading_firmware_path'])
             finally:
                 bridge.close()
 

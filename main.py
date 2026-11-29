@@ -22,15 +22,26 @@ def make_server(bridge, port=0):
             pass
 
         def do_GET(self):
-            files = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
+            files = {
+                '/': ('index.html', 'text/html'),
+                '/app.js': ('app.js', 'text/javascript'),
+                '/style.css': ('style.css', 'text/css'),
+                '/axon.ico': ('axon.ico', 'image/x-icon'),
+                '/favicon.ico': ('axon.ico', 'image/x-icon'),
+            }
             route = self.path.split('?')[0]
             if route not in files:
                 self.send_error(404)
                 return
             filename, mime = files[route]
-            content = (ROOT / filename).read_bytes().replace(b'__API_TOKEN__', token.encode())
+            content = (ROOT / filename).read_bytes()
+            if mime.startswith('text/'):
+                content = content.replace(b'__API_TOKEN__', token.encode())
+                content_type = mime + '; charset=utf-8'
+            else:
+                content_type = mime
             self.send_response(200)
-            self.send_header('Content-Type', mime + '; charset=utf-8')
+            self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(content)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')

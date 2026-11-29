@@ -26,6 +26,7 @@ class Bridge:
         self.saved = dict(favorites=[], presets={})
         self.settings = dict(header='AA55', max_channels=12, ranges=RAM_RANGES, crc='CRC-16/MODBUS')
         self.firmware = None
+        self.firmware_revision = 0
         self.slots = []
         self.path = None
         self.stamp = None
@@ -172,7 +173,7 @@ class Bridge:
         self.changed = False
         self.ignored_active = False
         self.ignored_stamp = None
-        self.future = self.pool.submit(parse_firmware, self.loading_path)
+        self.future = self.pool.submit(parse_firmware, self.loading_path, self.storage.directory / 'cache')
         self._ensure_watcher()
 
     @staticmethod
@@ -242,6 +243,8 @@ class Bridge:
         self.proxy_config = ProxyConfig()
         self.manager.reset()
         self.firmware, self.path, self.stamp = None, None, None
+        self.loading_path = None
+        self.firmware_revision += 1
         self.changed = False
         self.ignored_active = False
         self.ignored_stamp = None
@@ -337,20 +340,23 @@ class Bridge:
         options = dict(header=bytes.fromhex(self.settings['header']), max_channels=self.settings['max_channels'], ranges=self.settings['ranges'])
         return selected, (self.firmware or {}).get('fingerprint', 0), options
 
-    def snapshot(self):
+    def snapshot(self, known_firmware_revision=None):
         if self.future and self.future.done():
             pending, self.future = self.future, None
             try:
                 loaded = pending.result()
                 self.firmware = loaded
+                self.firmware_revision += 1
                 self.stamp = self.loading_stamp
                 self.path = self.loading_path
+                self.loading_path = None
                 self.changed = False
                 self.ignored_active = False
                 self.ignored_stamp = None
                 self.error = ''
                 self.persist()
             except Exception as error:
+                self.loading_path = None
                 self.error = str(error)
                 self.changed = False
                 self.ignored_active = bool(self.path and self.stamp)
@@ -358,7 +364,13 @@ class Bridge:
         changed = self.changed
         firmware = None
         if self.firmware:
-            firmware = {**self.firmware, 'symbols': [{**s, 'valid': in_ram(s['address'], s['size'], self.settings['ranges'])} for s in self.firmware['symbols']]}
+            if known_firmware_revision is not None and known_firmware_revision == self.firmware_revision:
+                firmware = {k: v for k, v in self.firmware.items() if k != 'symbols'}
+                firmware['revision'] = self.firmware_revision
+                firmware['symbols_unchanged'] = True
+            else:
+                firmware = {**self.firmware, 'revision': self.firmware_revision,
+                            'symbols': [{**s, 'valid': in_ram(s['address'], s['size'], self.settings['ranges'])} for s in self.firmware['symbols']]}
         frame, frame_error = None, ''
         if self.slots:
             try:
@@ -379,6 +391,7 @@ class Bridge:
                     frame=frame, frame_error=frame_error, transport=transport, logs=list(self.manager.log),
                     workspace=dict(name=self.workspace_name, path=str(self.workspace_path) if self.workspace_path else None,
                                    generation=self.workspace_generation, firmware_path=self.path,
+                                   loading_firmware_path=self.loading_path if self.future else None,
                                    status='error' if self.save_error else 'pending' if self.dirty else 'saved',
                                    save_error=self.save_error, recent=self.app_state['recent_workspaces'],
                                    native_dialog=bool(self.window)))
@@ -393,8 +406,9 @@ class Bridge:
                                                      link=data.get('link', ''), include_context=data.get('include_context', True))}
                 if action == 'serial_ports':
                     return {'ports': list_serial_ports()}
-                self._action(action, data or {})
-                return self.snapshot()
+                payload_data = data or {}
+                self._action(action, payload_data)
+                return self.snapshot(known_firmware_revision=payload_data.get('firmware_revision') if action == 'state' else None)
             except Exception as error:
                 return {'request_error': str(error)}
 
@@ -407,6 +421,7 @@ class Bridge:
             if self.future:
                 raise ValueError('Wait for the current parse to finish.')
             self.firmware, self.path, self.stamp = demo(), None, None
+            self.firmware_revision += 1
             self.changed = False
             self.ignored_active = False
             self.ignored_stamp = None
@@ -471,6 +486,7 @@ class Bridge:
         elif action == 'settings':
             settings = self.validate_settings(data)
             self.settings = settings
+            self.firmware_revision += 1
             self.persist()
         elif action == 'transport_connect':
             kind = data.get('kind')

@@ -22,6 +22,7 @@ exe = EXE(
     analysis.datas,
     [],
     name='Axon',
+    icon=str(root / 'web' / 'axon.ico'),
     debug=False,
     strip=False,
     upx=False,

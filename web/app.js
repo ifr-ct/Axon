@@ -11,9 +11,28 @@ const icons = {
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
   file: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9ZM14 3v6h6M8 13h8m-8 4h5"/>',
-  copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>'
+  copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5Z"/>'
 };
 document.querySelectorAll('[data-icon]').forEach((el) => { el.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[el.dataset.icon]}</svg>`; });
+function applyTheme(theme) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('axon-theme', next); } catch {}
+  const toggle = $('#theme-toggle');
+  if (toggle) {
+    const label = next === 'dark' ? '切换到浅色模式' : '切换到深色模式';
+    const iconName = next === 'dark' ? 'sun' : 'moon';
+    toggle.title = label;
+    toggle.setAttribute('aria-label', label);
+    toggle.innerHTML = `<i data-icon="${iconName}"><svg viewBox="0 0 24 24" aria-hidden="true">${icons[iconName]}</svg></i>`;
+  }
+}
+applyTheme(document.documentElement.dataset.theme || 'dark');
+$('#theme-toggle')?.addEventListener('click', () => {
+  applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+});
 let state = null;
 let outputFormat = 'hex';
 let currentView = 'workspace';
@@ -22,6 +41,8 @@ let dragging = null;
 let toastTimer;
 let lastSnapshot = '';
 let workspaceGeneration = null;
+let lastWorkspaceFirmwarePath = null;
+let lastLoadingFirmwarePath = '';
 let workspaceDialogAction = 'open';
 const openBranches = new Set();
 const searchBranchOverrides = new Map();
@@ -46,11 +67,17 @@ async function api(action, data = {}, silent = false) {
   busy = true;
   try {
     const next = await request(action, data);
-    const serialized = JSON.stringify(next);
+    if (next.firmware?.symbols_unchanged && state?.firmware?.revision === next.firmware.revision && Array.isArray(state.firmware.symbols)) {
+      next.firmware = {...next.firmware, symbols: state.firmware.symbols};
+      delete next.firmware.symbols_unchanged;
+    }
+    const lightState = state?.firmware ? {...state, firmware: {...state.firmware, symbols: undefined}} : state;
+    const lightNext = next.firmware ? {...next, firmware: {...next.firmware, symbols: undefined}} : next;
+    const serialized = JSON.stringify(lightNext);
     if (serialized !== lastSnapshot) {
       const oldError = state?.error;
       const wasChanged = state?.changed;
-      const workspaceOnly = state && JSON.stringify({...state, workspace:undefined}) === JSON.stringify({...next, workspace:undefined});
+      const workspaceOnly = lightState && JSON.stringify({...lightState, workspace:undefined}) === JSON.stringify({...lightNext, workspace:undefined});
       state = next;
       lastSnapshot = serialized;
       if (workspaceOnly) renderWorkspace();
@@ -89,7 +116,9 @@ function render() {
   $('#metric-channels').innerHTML = `${state.slots.length} <small>/ ${state.settings.max_channels}</small>`;
   $('#metric-size').innerHTML = state.frame ? `${state.frame.size} <small>B</small>` : '—';
   $('#metric-crc').textContent = state.frame?.crc || '—';
-  $('#metric-ram').textContent = !state.slots.length ? '—' : state.slots.every((p) => symbols.get(p)?.valid) ? 'Pass' : 'Warning';
+  const ramState = !state.slots.length ? '' : state.slots.every((p) => symbols.get(p)?.valid) ? 'metric-ok' : 'metric-warn';
+  $('#metric-ram').className = ramState;
+  $('#metric-ram').textContent = !state.slots.length ? '—' : ramState === 'metric-ok' ? 'Pass' : 'Warning';
   $('#channel-preview').textContent = state.slots.length ? state.slots.map((p) => p.split('.').pop()).join(' · ') : 'Select symbols to get started';
   $('#channel-preview').title = state.slots.join('\n');
   $('#favorites-count').textContent = state.favorites.length;
@@ -114,7 +143,14 @@ function render() {
 
 function renderConnections() {
   const transport = state.transport;
+  const setCardState = (card, cardState) => {
+    const el = document.querySelector(`[data-card="${card}"]`);
+    if (el) el.dataset.state = cardState;
+  };
   if (!transport || typeof transport !== 'object') {
+    setCardState('serial', 'error');
+    setCardState('tcp', 'error');
+    setCardState('proxy', 'error');
     $('#serial-state').innerHTML = '<b class="status-dot red"></b>Backend outdated';
     $('#tcp-state').innerHTML = '<b class="status-dot red"></b>Backend outdated';
     $('#proxy-state').innerHTML = '<b class="status-dot red"></b>Backend outdated';
@@ -155,6 +191,10 @@ function renderConnections() {
   ['#proxy-host', '#proxy-port'].forEach((selector) => { $(selector).disabled = proxyRunning; });
   $('#proxy-start').disabled = proxyRunning;
   $('#proxy-stop').disabled = !proxyRunning;
+
+  setCardState('serial', serialConnected ? 'connected' : serialSelected && transport.error ? 'error' : 'idle');
+  setCardState('tcp', tcpConnected ? 'connected' : tcpSelected && transport.error ? 'error' : 'idle');
+  setCardState('proxy', proxyRunning ? 'connected' : proxyError ? 'error' : 'idle');
 
   $('#use-mock').disabled = transport.kind === 'mock' && transport.connected;
 }
@@ -208,7 +248,7 @@ function openReparseDialog() {
 function renderFavorites(symbols) {
   $('#favorites-list').innerHTML = state.favorites.filter((path) => matches(symbols.get(path), path)).map((path) => {
     const s = symbols.get(path), selected = state.slots.includes(path);
-    return `<div class="favorite-row"><span class="type-icon ${s?.type_id ? 'int' : ''}">${s ? typeLabel(s) : '?'}</span><div class="variable-info"><div class="variable-name ${!s ? 'missing' : ''}" title="${esc(path)}">${esc(path)}</div><div class="variable-address">${s ? `${address(s.address)} · ${s.type}` : 'Missing · 等待符号重新匹配'}</div></div><button class="pill ${selected ? 'selected' : ''}" data-action="toggle-slot" data-path="${esc(path)}" ${!s || !s.valid ? 'disabled' : ''}><b class="status-dot ${!s || !s.valid ? 'amber' : selected ? '' : 'gray'}"></b>${!s ? 'Missing' : !s.valid ? 'RAM' : selected ? 'Added' : '＋ Add'}</button><button class="remove-fav" data-action="favorite" data-path="${esc(path)}" title="取消收藏" aria-label="取消收藏">×</button></div>`;
+    return `<div class="favorite-row"><span class="type-icon ${s?.type === 'bool' ? 'bool' : s?.type_id ? 'int' : 'float'}">${s ? typeLabel(s) : '?'}</span><div class="variable-info"><div class="variable-name ${!s ? 'missing' : ''}" title="${esc(path)}">${esc(path)}</div><div class="variable-address">${s ? `${address(s.address)} · ${s.type}` : 'Missing · 等待符号重新匹配'}</div></div><button class="pill ${selected ? 'selected' : ''}" data-action="toggle-slot" data-path="${esc(path)}" ${!s || !s.valid ? 'disabled' : ''}><b class="status-dot ${!s || !s.valid ? 'amber' : selected ? '' : 'gray'}"></b>${!s ? 'Missing' : !s.valid ? 'RAM' : selected ? 'Added' : '＋ Add'}</button><button class="remove-fav" data-action="favorite" data-path="${esc(path)}" title="取消收藏" aria-label="取消收藏">×</button></div>`;
   }).join('') || empty(state.favorites.length ? '没有匹配的收藏变量。' : '点击变量旁的 ☆，收藏常用变量。');
 }
 
@@ -300,16 +340,32 @@ function setView(view) {
 function renderWorkspace() {
   const workspace = state.workspace;
   if (!workspace) return;
+  const activePath = workspace.firmware_path || '';
+  const loadingPath = workspace.loading_firmware_path || '';
   if (workspaceGeneration !== workspace.generation) {
     workspaceGeneration = workspace.generation;
     openBranches.clear();
     searchBranchOverrides.clear();
     $('#search').value = '';
-    $('#firmware-path').value = workspace.firmware_path || '';
+    $('#firmware-path').value = loadingPath || activePath;
+    lastWorkspaceFirmwarePath = activePath;
+    lastLoadingFirmwarePath = loadingPath;
     if (currentView === 'settings') setView('settings');
     if (currentView === 'connections') {
       populateConnectionForm();
       refreshSerialPorts(true);
+    }
+  } else {
+    const inputFocused = document.activeElement === $('#firmware-path');
+    if (loadingPath && loadingPath !== lastLoadingFirmwarePath) {
+      if (!inputFocused) $('#firmware-path').value = loadingPath;
+      lastLoadingFirmwarePath = loadingPath;
+    } else if (!loadingPath && lastLoadingFirmwarePath) {
+      lastLoadingFirmwarePath = '';
+    }
+    if (activePath !== lastWorkspaceFirmwarePath) {
+      if (!inputFocused) $('#firmware-path').value = activePath;
+      lastWorkspaceFirmwarePath = activePath;
     }
   }
   $('#workspace-name').textContent = workspace.name;
@@ -370,7 +426,12 @@ $('#demo').onclick = () => api('demo');
 $('#empty-demo').onclick = () => api('demo');
 $('#load').onclick = () => api('load', {path:$('#firmware-path').value.trim().replace(/^"|"$/g, '')});
 $('#firmware-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#load').click(); });
-$('#browse').onclick = () => api('browse');
+$('#browse').onclick = async () => {
+  $('#firmware-path').blur();
+  const result = await api('browse');
+  const nextPath = result?.workspace?.loading_firmware_path || result?.workspace?.firmware_path;
+  if (nextPath) $('#firmware-path').value = nextPath;
+};
 $('#reload').onclick = () => { if (state?.changed) openReparseDialog(); else api('reload'); };
 $('#change-alert').onclick = () => { if (state?.changed) openReparseDialog(); else toast('固件文件未变更'); };
 $('#ignore-reparse').onclick = async () => {
@@ -447,15 +508,29 @@ $('#settings-form').onsubmit = async (e) => {
   } catch (error) { toast(error.message); }
 };
 $('#slots-list').addEventListener('dragstart', (e) => { const row = e.target.closest('.slot-row'); if (!row) return; dragging = Number(row.dataset.index); row.classList.add('dragging'); e.dataTransfer.setData('text/plain', String(dragging)); e.dataTransfer.effectAllowed = 'move'; });
-$('#slots-list').addEventListener('dragover', (e) => { if (dragging !== null) e.preventDefault(); });
+$('#slots-list').addEventListener('dragover', (e) => {
+  if (dragging === null) return;
+  e.preventDefault();
+  const row = e.target.closest('.slot-row');
+  document.querySelectorAll('#slots-list .drag-over').forEach((el) => { if (el !== row) el.classList.remove('drag-over'); });
+  if (row && Number(row.dataset.index) !== dragging) row.classList.add('drag-over');
+});
+$('#slots-list').addEventListener('dragleave', (e) => {
+  const row = e.target.closest('.slot-row');
+  if (row && !row.contains(e.relatedTarget)) row.classList.remove('drag-over');
+});
 $('#slots-list').addEventListener('drop', async (e) => {
   e.preventDefault(); const row = e.target.closest('.slot-row');
+  document.querySelectorAll('#slots-list .drag-over').forEach((el) => el.classList.remove('drag-over'));
   if (row && dragging !== null) { const paths = [...state.slots]; const [moved] = paths.splice(dragging, 1); paths.splice(Number(row.dataset.index), 0, moved); dragging = null; await api('slots', {paths}); }
 });
-$('#slots-list').addEventListener('dragend', () => { dragging = null; document.querySelectorAll('.dragging').forEach((el) => el.classList.remove('dragging')); });
-$('#dropzone').addEventListener('dragover', (e) => e.preventDefault());
+$('#slots-list').addEventListener('dragend', () => { dragging = null; document.querySelectorAll('.dragging, #slots-list .drag-over').forEach((el) => el.classList.remove('dragging', 'drag-over')); });
+$('#dropzone').addEventListener('dragenter', (e) => { e.preventDefault(); $('#dropzone').classList.add('drag-active'); });
+$('#dropzone').addEventListener('dragover', (e) => { e.preventDefault(); $('#dropzone').classList.add('drag-active'); });
+$('#dropzone').addEventListener('dragleave', (e) => { if (!e.currentTarget.contains(e.relatedTarget)) $('#dropzone').classList.remove('drag-active'); });
 $('#dropzone').addEventListener('drop', (e) => {
   e.preventDefault();
+  $('#dropzone').classList.remove('drag-active');
   const file = e.dataTransfer.files[0];
   if (file?.path) { $('#firmware-path').value = file.path; $('#load').click(); }
   else if (file && window.pywebview) { /* Native DOM drop callback resolves the full path. */ }
@@ -570,4 +645,6 @@ $('#copy-integration').onclick = async () => {
   }
 };
 api('state');
-setInterval(() => { if (!busy) api('state', {}, true); }, 1200);
+setInterval(() => {
+  if (!busy) api('state', state?.firmware?.revision != null ? {firmware_revision: state.firmware.revision} : {}, true);
+}, 1200);

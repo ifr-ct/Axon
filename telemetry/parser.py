@@ -1,8 +1,15 @@
 """Resolve statically located DWARF variables without guessing dynamic locations."""
 from collections import Counter
+import hashlib
 from io import BytesIO
+import json
+import os
 from pathlib import Path
+import tempfile
 import zlib
+
+PARSER_CACHE_VERSION = 1
+MAX_CACHE_ENTRIES = 16
 
 TYPE_MAP = {(2, 1): (6, 'bool'), (4, 4): (0, 'float'), (5, 4): (1, 'int32'), (7, 4): (2, 'uint32'),
             (5, 2): (3, 'int16'), (7, 2): (4, 'uint16'), (5, 1): (5, 'int8'),
@@ -27,24 +34,86 @@ def demo():
                 warnings=['Demo symbols • no firmware file loaded'], fingerprint_source='Demo fixture')
 
 
-def parse_firmware(path):
+def _read_cache(cache_dir, digest, filename):
+    cache_file = Path(cache_dir) / f'v{PARSER_CACHE_VERSION}_{digest}.json'
+    try:
+        cached = json.loads(cache_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(cached, dict)
+            or type(cached.get('fingerprint')) is not int
+            or not isinstance(cached.get('fingerprint_source'), str)
+            or not isinstance(cached.get('symbols'), list)
+            or not isinstance(cached.get('warnings'), list)):
+        return None
+    try:
+        os.utime(cache_file, None)
+    except OSError:
+        pass
+    return dict(name=filename, fingerprint=cached['fingerprint'],
+                fingerprint_source=cached['fingerprint_source'],
+                symbols=cached['symbols'], warnings=cached['warnings'])
+
+
+def _write_cache(cache_dir, digest, result):
+    directory = Path(cache_dir)
+    temp_path = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({
+            'fingerprint': result['fingerprint'],
+            'fingerprint_source': result['fingerprint_source'],
+            'symbols': result['symbols'],
+            'warnings': result['warnings'],
+        }, ensure_ascii=False, separators=(',', ':'))
+        fd, raw_temp = tempfile.mkstemp(prefix='.tmp_axon_cache_', suffix='.json', dir=directory)
+        temp_path = Path(raw_temp)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(payload)
+        os.replace(temp_path, directory / f'v{PARSER_CACHE_VERSION}_{digest}.json')
+        temp_path = None
+        entries = sorted(directory.glob('v*_*.json'), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in entries[MAX_CACHE_ENTRIES:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        if temp_path and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
+def parse_firmware(path, cache_dir=None):
+    source_path = Path(path)
+    content = source_path.read_bytes()
+    digest = hashlib.sha256(content).hexdigest() if cache_dir else ''
+    if cache_dir:
+        cached = _read_cache(cache_dir, digest, source_path.name)
+        if cached is not None:
+            return cached
+
     from elftools.elf.elffile import ELFFile
     from elftools.dwarf.dwarf_expr import DWARFExprParser
 
-    content = Path(path).read_bytes()
     elf = ELFFile(BytesIO(content))
     if elf.elfclass != 32 or not elf.little_endian or elf['e_type'] != 'ET_EXEC' or elf['e_machine'] != 'EM_ARM':
         raise ValueError('Expected a linked 32-bit little-endian ARM ELF/AXF executable.')
     if not elf.has_dwarf_info():
         raise ValueError('No DWARF debug information. Rebuild firmware with debug symbols.')
-    dwarf = elf.get_dwarf_info()
+    dwarf = elf.get_dwarf_info(relocate_dwarf_sections=False)
     expressions = DWARFExprParser(dwarf.structs)
     warnings, rows, candidates = [], [], []
     skipped_locations = 0
-    allocated = [s for s in elf.iter_sections() if s['sh_flags'] & 2 and s['sh_flags'] & 1]
+    allocated = tuple((s['sh_addr'], s['sh_addr'] + s['sh_size'])
+                      for s in elf.iter_sections() if (s['sh_flags'] & 3) == 3)
 
-    def attr(die, name, default=None):
-        value = die.attributes.get(name)
+    unwrap_cache = {}
+    size_cache = {}
+    dims_cache = {}
+    member_cache = {}
+
+    def attr(die, name_key, default=None):
+        value = die.attributes.get(name_key)
         return value.value if value else default
 
     def name(die):
@@ -55,15 +124,27 @@ def parse_firmware(path):
         return die.get_DIE_from_attribute('DW_AT_type') if 'DW_AT_type' in die.attributes else None
 
     def unwrap(die):
+        if not die:
+            return None
+        cached = unwrap_cache.get(die.offset)
+        if cached is not None or die.offset in unwrap_cache:
+            return cached
+        current = die
         seen = set()
-        while die and die.tag in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type', 'DW_TAG_restrict_type', 'DW_TAG_atomic_type'):
-            if die.offset in seen:
-                return None
-            seen.add(die.offset)
-            die = ref(die)
-        return die
+        while current and current.tag in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type',
+                                          'DW_TAG_restrict_type', 'DW_TAG_atomic_type'):
+            if current.offset in seen:
+                current = None
+                break
+            seen.add(current.offset)
+            current = ref(current)
+        unwrap_cache[die.offset] = current
+        return current
 
     def dimensions(die):
+        cached = dims_cache.get(die.offset)
+        if cached is not None:
+            return cached
         result = []
         for sub in die.iter_children():
             if sub.tag == 'DW_TAG_subrange_type':
@@ -78,20 +159,28 @@ def parse_firmware(path):
                 result.append((lower, count))
         if not result:
             raise ValueError('unsized array')
-        return result
+        frozen = tuple(result)
+        dims_cache[die.offset] = frozen
+        return frozen
 
     def size(die):
         die = unwrap(die)
         if not die:
             return 0
+        cached = size_cache.get(die.offset)
+        if cached is not None:
+            return cached
         explicit = attr(die, 'DW_AT_byte_size')
         if explicit is not None:
+            size_cache[die.offset] = explicit
             return explicit
         if die.tag == 'DW_TAG_array_type':
             value = size(ref(die))
             for _, count in dimensions(die):
                 value *= count
+            size_cache[die.offset] = value
             return value
+        size_cache[die.offset] = 0
         return 0
 
     def member_offset(member):
@@ -104,49 +193,75 @@ def parse_firmware(path):
                 return ops[0].args[0]
         raise ValueError('nonconstant member offset')
 
+    def members_of(die):
+        cached = member_cache.get(die.offset)
+        if cached is not None:
+            return cached
+        items = []
+        is_union = die.tag == 'DW_TAG_union_type'
+        for member in die.iter_children():
+            if member.tag != 'DW_TAG_member' or attr(member, 'DW_AT_external', False):
+                continue
+            member_name = name(member)
+            suffix = '.' + member_name if member_name else ''
+            try:
+                if 'DW_AT_bit_size' in member.attributes:
+                    raise ValueError('bitfield is not addressable')
+                offset = 0 if is_union else member_offset(member)
+                items.append((suffix, offset, ref(member), None))
+            except ValueError as error:
+                items.append((suffix, 0, None, str(error)))
+        frozen = tuple(items)
+        member_cache[die.offset] = frozen
+        return frozen
+
     def expand(die, path_name, address, depth=0):
         if depth > 32 or len(rows) >= 100000:
             raise ValueError('expansion limit reached (32 levels / 100000 leaves)')
         die = unwrap(die)
         if not die:
             raise ValueError('missing type')
-        if die.tag in ('DW_TAG_structure_type', 'DW_TAG_class_type', 'DW_TAG_union_type'):
-            for member in die.iter_children():
-                if member.tag != 'DW_TAG_member' or attr(member, 'DW_AT_external', False):
+        tag = die.tag
+        if tag in ('DW_TAG_structure_type', 'DW_TAG_class_type', 'DW_TAG_union_type'):
+            for suffix, offset, member_type, err in members_of(die):
+                child_path = path_name + suffix
+                if err is not None:
+                    warnings.append(f'{child_path}: {err}')
                     continue
-                child_path = path_name + ('.' + name(member) if name(member) else '')
                 try:
-                    if 'DW_AT_bit_size' in member.attributes:
-                        raise ValueError('bitfield is not addressable')
-                    offset = 0 if die.tag == 'DW_TAG_union_type' else member_offset(member)
-                    expand(ref(member), child_path, address + offset, depth + 1)
+                    expand(member_type, child_path, address + offset, depth + 1)
                 except ValueError as error:
                     warnings.append(f'{child_path}: {error}')
-        elif die.tag == 'DW_TAG_array_type':
+        elif tag == 'DW_TAG_array_type':
             element = ref(die)
             dims = dimensions(die)
-            if size(element) <= 0:
+            elem_size = size(element)
+            if elem_size <= 0:
                 raise ValueError('unknown element size')
+            strides = [elem_size] * len(dims)
+            for idx in range(len(dims) - 2, -1, -1):
+                strides[idx] = strides[idx + 1] * dims[idx + 1][1]
+
             def walk(index, prefix, base):
                 if index == len(dims):
                     expand(element, prefix, base, depth + 1)
                     return
-                stride = size(element)
-                for _, count in dims[index + 1:]:
-                    stride *= count
                 lower, count = dims[index]
                 if count > 100000:
                     raise ValueError('array expansion limit reached')
+                stride = strides[index]
                 for i in range(count):
                     walk(index + 1, f'{prefix}[{lower + i}]', base + stride * i)
+
             walk(0, path_name, address)
         else:
-            base_type = unwrap(ref(die)) if die.tag == 'DW_TAG_enumeration_type' else die
-            key = (attr(base_type, 'DW_AT_encoding'), size(die)) if base_type else None
-            if key not in TYPE_MAP or die.tag not in ('DW_TAG_base_type', 'DW_TAG_enumeration_type'):
+            base_type = unwrap(ref(die)) if tag == 'DW_TAG_enumeration_type' else die
+            elem_size = size(die)
+            key = (attr(base_type, 'DW_AT_encoding'), elem_size) if base_type else None
+            if key not in TYPE_MAP or tag not in ('DW_TAG_base_type', 'DW_TAG_enumeration_type'):
                 raise ValueError('unsupported type (pointer, double, or incomplete type)')
             tid, kind = TYPE_MAP[key]
-            rows.append(dict(path=path_name, address=address, type_id=tid, type=kind, size=size(die)))
+            rows.append(dict(path=path_name, address=address, type_id=tid, type=kind, size=elem_size))
 
     for cu in dwarf.iter_CUs():
         cu_name = name(cu.get_top_DIE())
@@ -161,7 +276,7 @@ def parse_firmware(path):
             if len(ops) != 1 or ops[0].op_name != 'DW_OP_addr':
                 continue  # Stack locals and computed locations are not static RAM symbols.
             address = ops[0].args[0]
-            if not any(s['sh_addr'] <= address < s['sh_addr'] + s['sh_size'] for s in allocated):
+            if not any(start <= address < end for start, end in allocated):
                 continue
             declaration = die.get_DIE_from_attribute('DW_AT_specification') if 'DW_AT_specification' in die.attributes else die
             variable_name = name(declaration) or name(die)
@@ -192,13 +307,13 @@ def parse_firmware(path):
     if symtab:
         for symbol in symtab.get_symbol_by_name('g_telemetry_build_stamp') or []:
             index = symbol['st_shndx']
-            size = symbol['st_size']
-            if not isinstance(index, int) or size <= 0:
+            sym_size = symbol['st_size']
+            if not isinstance(index, int) or sym_size <= 0:
                 continue
             section = elf.get_section(index)
             offset = symbol['st_value'] - section['sh_addr']
-            if section['sh_type'] != 'SHT_NOBITS' and 0 <= offset <= section['sh_size'] - size:
-                stamp = section.data()[offset:offset + size].split(b'\0', 1)[0]
+            if section['sh_type'] != 'SHT_NOBITS' and 0 <= offset <= section['sh_size'] - sym_size:
+                stamp = section.data()[offset:offset + sym_size].split(b'\0', 1)[0]
                 fingerprint = zlib.crc32(stamp)
                 source = 'CRC32(g_telemetry_build_stamp)'
                 break
@@ -206,4 +321,7 @@ def parse_firmware(path):
         warnings.append('No supported static RAM leaves found.')
     if skipped_locations:
         warnings.insert(0, f'{skipped_locations} dynamic/location-list variables skipped (includes optimized stack locals).')
-    return dict(name=Path(path).name, fingerprint=fingerprint, fingerprint_source=source, symbols=rows, warnings=warnings)
+    result = dict(name=source_path.name, fingerprint=fingerprint, fingerprint_source=source, symbols=rows, warnings=warnings)
+    if cache_dir:
+        _write_cache(cache_dir, digest, result)
+    return result
