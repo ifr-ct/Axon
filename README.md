@@ -172,12 +172,12 @@ python -m venv .venv
 点击顶部“固件接入库”打开两页式集成工作台：
 
 1. **01 / 固件接入库生成器**：
-   - **运行环境适配**：选择 **裸机（PRIMASK 保存/恢复）**、**FreeRTOS（`taskENTER_CRITICAL`）** 或 **自定义临界区宏**，零动态分配（无 `malloc`）、零外设/HAL 依赖，兼容 Keil AC5/AC6、ARM-GCC、IAR 及 C++。
+   - **运行环境适配**：选择 **裸机（PRIMASK 保存/恢复，零 CMSIS 依赖）**、**FreeRTOS（`taskENTER_CRITICAL`）** 或 **自定义临界区宏**，零动态分配（无 `malloc`）、零外设/HAL 依赖，兼容 Keil AC5/AC6、ARM-GCC、IAR 及 C++。自定义模式生成独立 `axon_port_user.h`（未填锁宏时编译期 `#error` 阻断；重导出到同一目录时自动保留不覆盖）。
    - **自主指定 MCU RAM 白名单**：默认载入当前工作区区间，支持自由增删与备注名称；需对照芯片参考手册和实际链接脚本（`.sct` / `.ld` / `.map`）核对起止地址，勾选后可同步回写工作区白名单。
-   - **导出 5 个文件**：`axon_config.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c`（在 Keil 仅需对此文件勾选 *Always Build*）与 `README_AXON.md`，支持单文件复制、直接导出到工程目录或下载 ZIP。
-   - **私有串口协议库适配**：除 `axon_rx_push` + `axon_poll` 流式接收外，库内提供整帧直通入口 `axon_apply_frame()`（复用工程自有拆包器）与 `axon_sample_floats()` / `axon_snapshot_slots()`（独立浮点数组输出，可直接传入私有发送库并规避 Plotter 指针去重）。
+   - **导出接入文件**：`axon_config.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c`（支持 `-DAXON_BUILD_STAMP` 覆写；Keil 勾选 *Always Build*，CMake/Make/IAR 需配置每次链接强制重编以防增量构建沿用旧指纹）、`README_AXON.md`（自定义模式另含 `axon_port_user.h`），支持单文件复制、直接导出到工程目录或下载 ZIP。
+   - **私有串口协议库适配**：除 `axon_rx_push_at` / `axon_rx_push` + `axon_poll` 流式接收（按接收时间判断超时并滑动重同步）外，库内提供整帧直通入口 `axon_apply_frame()`（复用工程自有拆包器，**必须在任务/主循环上下文调用，严禁在 ISR 中调用**）与 `axon_sample_floats()` / `axon_snapshot_slots()`（独立浮点数组输出，可直接传入私有发送库并规避 Plotter 指针去重）。
 2. **02 / 协议与易错点说明**：
-   - 实时汇总当前工作区的帧头/通道上限、CRC16 测试向量、RAM 半开区间与溢出保护、Keil `Always Build` 指纹规则、ISR/临界区边界及私有协议库集成示例。
+   - 实时汇总当前工作区的帧头/通道上限、CRC16 测试向量、RAM 半开区间与溢出保护、增量构建指纹刷新（Keil/CMake/Make/IAR）、ISR/任务上下文边界及私有协议库集成示例。
 
 ## 线协议
 

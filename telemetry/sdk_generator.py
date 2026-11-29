@@ -10,6 +10,7 @@ from .protocol import RAM_RANGES
 
 VALID_PORTS = ('bare_metal', 'freertos', 'custom')
 VALID_RING_SIZES = (128, 256, 512, 1024, 2048)
+PRESERVE_EXISTING_FILES = frozenset({'axon_port_user.h'})
 PORT_LABELS = {
     'bare_metal': '裸机 (Bare-metal · PRIMASK)',
     'freertos': 'FreeRTOS (taskENTER_CRITICAL)',
@@ -155,9 +156,17 @@ def _render_config_h(cfg: dict) -> str:
 #define AXON_LOCK_EXIT()    taskEXIT_CRITICAL()
 #elif AXON_PORT_BARE_METAL
 #if defined(__CC_ARM)
+static __inline uint32_t axon_read_primask_(void) {{
+    register uint32_t reg_primask __asm("primask");
+    return reg_primask;
+}}
+static __inline void axon_write_primask_(uint32_t pri_mask) {{
+    register uint32_t reg_primask __asm("primask");
+    reg_primask = pri_mask;
+}}
 #define AXON_LOCK_DECLARE() uint32_t axon_primask_ = 0U
-#define AXON_LOCK_ENTER()   do {{ axon_primask_ = __get_PRIMASK(); __disable_irq(); }} while (0)
-#define AXON_LOCK_EXIT()    do {{ if ((axon_primask_ & 1U) == 0U) {{ __enable_irq(); }} }} while (0)
+#define AXON_LOCK_ENTER()   do {{ axon_primask_ = axon_read_primask_(); __disable_irq(); __schedule_barrier(); }} while (0)
+#define AXON_LOCK_EXIT()    do {{ __schedule_barrier(); axon_write_primask_(axon_primask_); }} while (0)
 #elif defined(__ICCARM__)
 #include <intrinsics.h>
 #define AXON_LOCK_DECLARE() __istate_t axon_primask_ = 0U
@@ -179,7 +188,12 @@ static __inline uint32_t axon_read_primask_(void) {{
 #define AXON_LOCK_EXIT()    do {{ (void)axon_primask_; }} while (0)
 #endif
 #elif AXON_PORT_CUSTOM
-/* Define these macros via compiler flags or edit here for your RTOS (e.g. RT-Thread / ThreadX). */
+/* User-owned RTOS lock macros live in axon_port_user.h (preserved on re-export) or compiler -D flags. */
+#ifndef AXON_SKIP_PORT_USER_HEADER
+#include "axon_port_user.h"
+#endif
+#if !defined(AXON_LOCK_ENTER) || !defined(AXON_LOCK_EXIT)
+#if defined(AXON_ALLOW_UNSAFE_NO_LOCK) && (AXON_ALLOW_UNSAFE_NO_LOCK)
 #ifndef AXON_LOCK_DECLARE
 #define AXON_LOCK_DECLARE() uint32_t axon_lock_dummy_ = 0U
 #endif
@@ -188,6 +202,13 @@ static __inline uint32_t axon_read_primask_(void) {{
 #endif
 #ifndef AXON_LOCK_EXIT
 #define AXON_LOCK_EXIT()    do {{ (void)axon_lock_dummy_; }} while (0)
+#endif
+#else
+#error "AXON_PORT_CUSTOM requires AXON_LOCK_DECLARE/AXON_LOCK_ENTER/AXON_LOCK_EXIT in axon_port_user.h (or -D flags). Define AXON_ALLOW_UNSAFE_NO_LOCK=1 only for single-threaded host tests."
+#endif
+#endif
+#ifndef AXON_LOCK_DECLARE
+#define AXON_LOCK_DECLARE() (void)0
 #endif
 #endif
 
@@ -296,6 +317,9 @@ typedef struct {{
     uint8_t rx_ring[AXON_RX_RING_SIZE];
     volatile uint16_t rx_head;
     volatile uint16_t rx_tail;
+    volatile uint32_t rx_first_push_ms;
+    volatile uint32_t rx_last_push_ms;
+    volatile uint8_t rx_has_push_time;
     uint8_t frame_buf[AXON_MAX_FRAME_LEN];
     uint16_t frame_len;
     uint32_t frame_timeout_ms;
@@ -313,10 +337,17 @@ void axon_init(axon_ctx_t *ctx, uint32_t frame_timeout_ms);
 /* ISR-safe SPSC push from UART/USB/TCP RX callback. Returns bytes accepted into ring buffer. */
 size_t axon_rx_push(axon_ctx_t *ctx, const uint8_t *data, size_t len);
 
+/* ISR-safe SPSC push with explicit receive timestamp (ms) so frame timeout tracks RX time rather than poll delay. */
+size_t axon_rx_push_at(axon_ctx_t *ctx, const uint8_t *data, size_t len, uint32_t rx_ms);
+
 /* Run in main loop or task: drains ring buffer, handles timeout/resync, applies valid frames. Returns decoded count. */
 uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms);
 
-/* Direct single-frame entry for projects that already frame packets in a private protocol parser. */
+/*
+ * Direct single-frame entry for projects that already frame packets in a private protocol parser.
+ * IMPORTANT: Uses AXON_LOCK_ENTER()/EXIT() (taskENTER_CRITICAL() in FreeRTOS) and MUST run in
+ * task or main-loop context ONLY. Never call from an ISR; pass ISR-framed packets to a task first.
+ */
 axon_err_t axon_apply_frame(axon_ctx_t *ctx, const uint8_t *frame, size_t len);
 
 /* Read active channels into independent out_values[] (safe against pointer-deduplicating plotters). Returns 0 if idle. */
@@ -409,7 +440,21 @@ size_t axon_pack_justfloat(const float *values, size_t count, uint8_t *out_buf, 
 
 typedef char axon_check_ring_pow2_[((AXON_RX_RING_SIZE & (AXON_RX_RING_SIZE - 1U)) == 0U) ? 1 : -1];
 typedef char axon_check_ring_fit_[(AXON_RX_RING_SIZE >= AXON_MAX_FRAME_LEN) ? 1 : -1];
+typedef char axon_check_max_ch_[(AXON_MAX_CHANNELS >= 1U && AXON_MAX_CHANNELS <= 255U) ? 1 : -1];
 typedef char axon_check_float_size_[(sizeof(float) == 4U) ? 1 : -1];
+
+static bool axon_channel_count_valid(uint8_t count)
+{{
+    if (count == 0U) {{
+        return false;
+    }}
+#if AXON_MAX_CHANNELS < 255U
+    if (count > AXON_MAX_CHANNELS) {{
+        return false;
+    }}
+#endif
+    return true;
+}}
 
 #define AXON_INVALID_LEN 0xFFFFU
 
@@ -500,7 +545,7 @@ static uint16_t axon_expected_len(const uint8_t *buf, uint16_t avail)
         if (avail < 8U) {{
             return 0U;
         }}
-        if (buf[7] == 0U || buf[7] > AXON_MAX_CHANNELS) {{
+        if (!axon_channel_count_valid(buf[7])) {{
             return AXON_INVALID_LEN;
         }}
         return (uint16_t)(10U + 5U * (uint16_t)buf[7]);
@@ -612,7 +657,40 @@ void axon_init(axon_ctx_t *ctx, uint32_t frame_timeout_ms)
     ctx->stats.fw_fingerprint = axon_crc32_str(g_telemetry_build_stamp);
 }}
 
-size_t axon_rx_push(axon_ctx_t *ctx, const uint8_t *data, size_t len)
+static uint16_t axon_timeout_resync(axon_ctx_t *ctx, uint16_t stale_bytes)
+{{
+    uint16_t decoded = 0U;
+    while (stale_bytes > 0U && ctx->frame_len > 0U) {{
+        uint16_t before = ctx->frame_len;
+        uint16_t consumed;
+        axon_discard_bytes(ctx, 1U);
+        decoded += axon_drain_frames(ctx);
+        consumed = (uint16_t)(before - ctx->frame_len);
+        if (consumed >= stale_bytes) {{
+            stale_bytes = 0U;
+        }} else {{
+            stale_bytes = (uint16_t)(stale_bytes - consumed);
+        }}
+    }}
+    return decoded;
+}}
+
+static bool axon_elapsed_gt(uint32_t later_ms, uint32_t earlier_ms, uint32_t limit_ms, uint32_t *out_gap)
+{{
+    uint32_t diff = (uint32_t)(later_ms - earlier_ms);
+    if (diff >= 0x80000000UL) {{
+        if (out_gap != NULL) {{
+            *out_gap = 0U;
+        }}
+        return false;
+    }}
+    if (out_gap != NULL) {{
+        *out_gap = diff;
+    }}
+    return diff > limit_ms;
+}}
+
+static size_t axon_rx_push_impl(axon_ctx_t *ctx, const uint8_t *data, size_t len, uint32_t rx_ms, uint8_t has_time)
 {{
     uint16_t head;
     uint16_t tail;
@@ -640,10 +718,31 @@ size_t axon_rx_push(axon_ctx_t *ctx, const uint8_t *data, size_t len)
     if (len > take) {{
         ctx->stats.rx_overflow_bytes += (uint32_t)(len - take);
     }}
+    if (take > 0U) {{
+        if (has_time != 0U) {{
+            if (used == 0U || ctx->rx_has_push_time == 0U) {{
+                ctx->rx_first_push_ms = rx_ms;
+            }}
+            ctx->rx_last_push_ms = rx_ms;
+            ctx->rx_has_push_time = 1U;
+        }} else {{
+            ctx->rx_has_push_time = 0U;
+        }}
+    }}
 
     AXON_COMPILER_BARRIER();
     ctx->rx_head = (uint16_t)(head + (uint16_t)take);
     return take;
+}}
+
+size_t axon_rx_push(axon_ctx_t *ctx, const uint8_t *data, size_t len)
+{{
+    return axon_rx_push_impl(ctx, data, len, 0U, 0U);
+}}
+
+size_t axon_rx_push_at(axon_ctx_t *ctx, const uint8_t *data, size_t len, uint32_t rx_ms)
+{{
+    return axon_rx_push_impl(ctx, data, len, rx_ms, 1U);
 }}
 
 uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
@@ -652,6 +751,10 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
     uint16_t tail;
     uint16_t pending;
     uint16_t decoded = 0U;
+    uint16_t stale_bytes = 0U;
+    uint8_t has_push_time = 0U;
+    uint32_t first_push_ms = now_ms;
+    uint32_t last_push_ms = now_ms;
     const uint16_t mask = (uint16_t)(AXON_RX_RING_SIZE - 1U);
 
     if (ctx == NULL) {{
@@ -662,32 +765,51 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
     tail = ctx->rx_tail;
     AXON_COMPILER_BARRIER();
     pending = (uint16_t)(head - tail);
-
-    if (ctx->frame_len > 0U && ctx->has_rx_time != 0U) {{
-        uint32_t gap_ms = (uint32_t)(now_ms - ctx->last_rx_ms);
-        if (pending > 0U && gap_ms > ctx->stats.max_gap_ms) {{
-            ctx->stats.max_gap_ms = gap_ms;
-        }}
-        if (gap_ms > ctx->frame_timeout_ms) {{
-            axon_discard_bytes(ctx, ctx->frame_len);
+    if (pending > 0U) {{
+        has_push_time = ctx->rx_has_push_time;
+        if (has_push_time != 0U) {{
+            first_push_ms = ctx->rx_first_push_ms;
+            last_push_ms = ctx->rx_last_push_ms;
         }}
     }}
 
-    if (pending > 0U) {{
-        ctx->last_rx_ms = now_ms;
-        ctx->has_rx_time = 1U;
+    if (ctx->frame_len > 0U && ctx->has_rx_time != 0U) {{
+        uint32_t gap_ms = 0U;
+        uint32_t ref_ms = (pending > 0U && has_push_time != 0U) ? first_push_ms : now_ms;
+        bool timed_out = axon_elapsed_gt(ref_ms, ctx->last_rx_ms, ctx->frame_timeout_ms, &gap_ms);
+        if (pending > 0U && gap_ms > ctx->stats.max_gap_ms) {{
+            ctx->stats.max_gap_ms = gap_ms;
+        }}
+        if (timed_out) {{
+            stale_bytes = ctx->frame_len;
+        }}
+    }}
+
+    if (pending == 0U) {{
+        if (stale_bytes > 0U) {{
+            decoded += axon_timeout_resync(ctx, stale_bytes);
+        }}
+        if (ctx->frame_len == 0U) {{
+            ctx->has_rx_time = 0U;
+        }}
+        return decoded;
     }}
 
     while (pending > 0U) {{
         uint16_t room = (uint16_t)(sizeof(ctx->frame_buf) - ctx->frame_len);
         uint16_t take;
+        uint16_t before;
+        uint16_t consumed;
         uint16_t i;
 
         if (room == 0U) {{
+            before = ctx->frame_len;
             decoded += axon_drain_frames(ctx);
             if (ctx->frame_len == sizeof(ctx->frame_buf)) {{
                 axon_discard_bytes(ctx, 1U);
             }}
+            consumed = (uint16_t)(before - ctx->frame_len);
+            stale_bytes = (consumed >= stale_bytes) ? 0U : (uint16_t)(stale_bytes - consumed);
             continue;
         }}
 
@@ -702,7 +824,26 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
         AXON_COMPILER_BARRIER();
         ctx->rx_tail = tail;
 
+        before = ctx->frame_len;
         decoded += axon_drain_frames(ctx);
+        consumed = (uint16_t)(before - ctx->frame_len);
+        stale_bytes = (consumed >= stale_bytes) ? 0U : (uint16_t)(stale_bytes - consumed);
+    }}
+
+    if (stale_bytes > 0U && ctx->frame_len > 0U) {{
+        decoded += axon_timeout_resync(ctx, stale_bytes);
+    }}
+
+    if (ctx->frame_len > 0U) {{
+        ctx->last_rx_ms = (has_push_time != 0U) ? last_push_ms : now_ms;
+        ctx->has_rx_time = 1U;
+        if (has_push_time != 0U &&
+            axon_elapsed_gt(now_ms, ctx->last_rx_ms, ctx->frame_timeout_ms, NULL)) {{
+            decoded += axon_timeout_resync(ctx, ctx->frame_len);
+        }}
+    }}
+    if (ctx->frame_len == 0U) {{
+        ctx->has_rx_time = 0U;
     }}
 
     return decoded;
@@ -713,7 +854,7 @@ axon_err_t axon_apply_frame(axon_ctx_t *ctx, const uint8_t *frame, size_t len)
     uint8_t cmd;
     uint8_t count;
     uint32_t fp;
-    uint8_t i;
+    uint16_t i;
     axon_slot_t staging[AXON_MAX_CHANNELS];
     AXON_LOCK_DECLARE();
 
@@ -745,7 +886,7 @@ axon_err_t axon_apply_frame(axon_ctx_t *ctx, const uint8_t *frame, size_t len)
     }}
 
     count = frame[7];
-    if (count == 0U || count > AXON_MAX_CHANNELS || len != (size_t)(10U + 5U * (size_t)count)) {{
+    if (!axon_channel_count_valid(count) || len != (size_t)(10U + 5U * (size_t)count)) {{
         ctx->stats.err_len += 1U;
         ctx->stats.last_error = (uint8_t)AXON_ERR_LEN;
         return AXON_ERR_LEN;
@@ -764,7 +905,7 @@ axon_err_t axon_apply_frame(axon_ctx_t *ctx, const uint8_t *frame, size_t len)
         return AXON_ERR_FINGERPRINT;
     }}
 
-    for (i = 0U; i < count; ++i) {{
+    for (i = 0U; i < (uint16_t)count; ++i) {{
         size_t pos = 8U + (size_t)i * 5U;
         uint32_t addr = axon_read_le32(&frame[pos]);
         uint8_t tid = frame[pos + 4U];
@@ -785,7 +926,7 @@ axon_err_t axon_apply_frame(axon_ctx_t *ctx, const uint8_t *frame, size_t len)
     }}
 
     AXON_LOCK_ENTER();
-    for (i = 0U; i < count; ++i) {{
+    for (i = 0U; i < (uint16_t)count; ++i) {{
         ctx->active_slots[i] = staging[i];
     }}
     ctx->active_count = count;
@@ -803,7 +944,7 @@ size_t axon_snapshot_slots(const axon_ctx_t *ctx, axon_slot_t *out_slots, size_t
 {{
     uint8_t count;
     uint8_t active;
-    uint8_t i;
+    uint16_t i;
     AXON_LOCK_DECLARE();
 
     if (ctx == NULL || out_slots == NULL || max_count == 0U) {{
@@ -817,7 +958,7 @@ size_t axon_snapshot_slots(const axon_ctx_t *ctx, axon_slot_t *out_slots, size_t
         if ((size_t)count > max_count) {{
             count = (uint8_t)max_count;
         }}
-        for (i = 0U; i < count; ++i) {{
+        for (i = 0U; i < (uint16_t)count; ++i) {{
             out_slots[i] = ctx->active_slots[i];
         }}
     }} else {{
@@ -892,19 +1033,61 @@ size_t axon_sample_floats(const axon_ctx_t *ctx, float *out_values, size_t max_c
 {justfloat_impl}'''
 
 
+def _render_port_user_h() -> str:
+    return '''#ifndef AXON_PORT_USER_H
+#define AXON_PORT_USER_H
+
+/*
+ * User-owned RTOS critical section hooks for AXON_PORT_CUSTOM.
+ * Re-exporting the SDK to the same directory will NOT overwrite this file once created.
+ *
+ * Uncomment ONE RTOS template below (or define your own lock macros):
+ *
+ * --- RT-Thread ---
+ * #include <rthw.h>
+ * #define AXON_LOCK_DECLARE() rt_base_t axon_irq_level_ = 0
+ * #define AXON_LOCK_ENTER()   do { axon_irq_level_ = rt_hw_interrupt_disable(); } while (0)
+ * #define AXON_LOCK_EXIT()    do { rt_hw_interrupt_enable(axon_irq_level_); } while (0)
+ *
+ * --- ThreadX ---
+ * #include "tx_api.h"
+ * #define AXON_LOCK_DECLARE() TX_INTERRUPT_SAVE_AREA
+ * #define AXON_LOCK_ENTER()   TX_DISABLE
+ * #define AXON_LOCK_EXIT()    TX_RESTORE
+ *
+ * --- CMSIS-RTOS2 ---
+ * #include "cmsis_os2.h"
+ * #define AXON_LOCK_DECLARE() int32_t axon_lock_state_ = 0
+ * #define AXON_LOCK_ENTER()   do { axon_lock_state_ = osKernelLock(); } while (0)
+ * #define AXON_LOCK_EXIT()    do { (void)osKernelRestoreLock(axon_lock_state_); } while (0)
+ */
+
+#endif /* AXON_PORT_USER_H */
+'''
+
+
 def _render_build_stamp_c() -> str:
     return '''#include "axon_telemetry.h"
 
 /*
- * Mark ONLY this file "Always Build" in Keil MDK (Options for File -> Always Build)
- * so every firmware link gets a fresh g_telemetry_build_stamp matching the .axf.
+ * CRITICAL: Rebuild this file on EVERY firmware link so g_telemetry_build_stamp
+ * changes whenever variable addresses may shift. Reusing an old axon_build_stamp.o
+ * in an incremental build lets stale frames pass fingerprint validation!
+ *
+ * - Keil MDK: Right-click axon_build_stamp.c -> Options for File -> check "Always Build".
+ * - CMake/Ninja/Make: Force-rebuild this object or pass -DAXON_BUILD_STAMP="\\"<unique-id>\\"".
+ * - IAR EWARM: Delete axon_build_stamp.o in Pre-build command line before each build.
  */
+#ifndef AXON_BUILD_STAMP
+#define AXON_BUILD_STAMP __DATE__ " " __TIME__
+#endif
+
 #if defined(__ICCARM__)
-__root const char g_telemetry_build_stamp[] = __DATE__ " " __TIME__;
+__root const char g_telemetry_build_stamp[] = AXON_BUILD_STAMP;
 #elif defined(__GNUC__) || defined(__ARMCC_VERSION) || defined(__CC_ARM)
-__attribute__((used)) const char g_telemetry_build_stamp[] = __DATE__ " " __TIME__;
+__attribute__((used)) const char g_telemetry_build_stamp[] = AXON_BUILD_STAMP;
 #else
-const char g_telemetry_build_stamp[] = __DATE__ " " __TIME__;
+const char g_telemetry_build_stamp[] = AXON_BUILD_STAMP;
 #endif
 '''
 
@@ -914,6 +1097,13 @@ def _render_readme(cfg: dict) -> str:
         f'| `{r["name"]}` | `0x{r["start"]:08X}` | `0x{r["end"]:08X}` | {_format_size(r["end"] - r["start"])} |'
         for r in cfg['ram_regions']
     )
+    custom_note = ''
+    if cfg['port'] == 'custom':
+        custom_note = (
+            '\n3. **自定义 RTOS 锁配置**：在 `axon_port_user.h` 中填写 `AXON_LOCK_DECLARE` / '
+            '`AXON_LOCK_ENTER` / `AXON_LOCK_EXIT`（未定义将触发 `#error` 阻止无锁并发）。'
+            '后续重新导出到同一目录时会自动保留已存在的 `axon_port_user.h`。\n'
+        )
     justfloat_block = ''
     if cfg['include_justfloat']:
         justfloat_block = '''
@@ -927,6 +1117,11 @@ if (tx_len > 0U) {
 }
 ```
 '''
+    files_list = (
+        '`axon_config.h`、`axon_port_user.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c`'
+        if cfg['port'] == 'custom'
+        else '`axon_config.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c`'
+    )
     return f'''# Axon C99 固件接入库
 
 - **当前配置模式**：{PORT_LABELS[cfg['port']]}
@@ -939,10 +1134,14 @@ if (tx_len > 0U) {
 | --- | --- | --- | --- |
 {regions_table}
 
-## 2. 工程引入与 Keil 构建配置
+## 2. 工程引入与增量构建指纹刷新（必做）
 
-1. 将 `axon_config.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c` 加入工程并添加头文件路径。
-2. **关键**：在 Keil MDK 中右键 **`axon_build_stamp.c`** → *Options for File* → 勾选 **Always Build**，确保每次重编译生成新的 `g_telemetry_build_stamp`（与 `.axf` 一致）。
+1. 将 {files_list} 加入工程并添加头文件路径。
+2. **关键（防增量构建沿用旧指纹）**：每次重新链接固件都必须重新编译 `axon_build_stamp.c`，否则复用旧 `axon_build_stamp.o` 会导致变量地址已变化但指纹不变、旧配置帧仍通过校验：
+   - **Keil MDK**：右键 `axon_build_stamp.c` → *Options for File* → 勾选 **Always Build**。
+   - **Makefile / ARM-GCC**：让 `axon_build_stamp.o` 依赖 `.PHONY`（`FORCE`），或每次链接传入 `-DAXON_BUILD_STAMP="\\"$(BUILD_ID)\\""`。
+   - **CMake / Ninja**：通过 `add_custom_target` 在 `PRE_BUILD` 阶段更新戳文件或强制重编 `axon_build_stamp.c`（也可通过编译宏 `-DAXON_BUILD_STAMP` 注入唯一构建号/时间戳）。
+   - **IAR EWARM**：在 *Pre-build command line* 删除旧 `axon_build_stamp.o`。{custom_note}
 
 ## 3. 接入示例
 
@@ -958,11 +1157,12 @@ void app_telemetry_init(void) {{
 }}
 
 /* UART DMA+IDLE / USB CDC / TCP 接收回调中调用（ISR 安全、无锁 SPSC） */
-void on_uart_rx_isr(const uint8_t *buf, size_t len) {{
-    axon_rx_push(&g_axon, buf, len);
+void on_uart_rx_isr(const uint8_t *buf, size_t len, uint32_t now_ms) {{
+    /* 推荐传接收时间戳，避免任务延迟轮询误触发超时；无 ISR 时钟可改调 axon_rx_push(&g_axon, buf, len) */
+    axon_rx_push_at(&g_axon, buf, len, now_ms);
 }}
 
-/* 主循环或遥测任务中周期调用 */
+/* 主循环或遥测任务中周期调用（任务上下文） */
 void telemetry_step(uint32_t now_ms) {{
     float vals[AXON_MAX_CHANNELS];
     axon_poll(&g_axon, now_ms);
@@ -977,20 +1177,25 @@ void telemetry_step(uint32_t now_ms) {{
 
 ### B. 已有私有串口协议库时如何适配
 
-- **复用私有拆包器**：如果工程已按帧切分数据包，直接把整帧传给 `axon_apply_frame(&g_axon, frame, len)`，无需再走 `axon_rx_push` / `axon_poll`。
+- **复用私有拆包器（必须任务上下文）**：如果工程已按帧切分数据包，把整帧传给 `axon_apply_frame(&g_axon, frame, len)`，无需再走 `axon_rx_push` / `axon_poll`。**注意：`axon_apply_frame()` 内部进入临界区（FreeRTOS 下调用 `taskENTER_CRITICAL()`），严禁在 UART/DMA ISR 中直接调用**；若私有拆包器在 ISR 中切帧，请先通过队列/流缓冲交由任务调用 `axon_apply_frame()`，或在 ISR 中只调 `axon_rx_push_at()`。
 - **复用私有发送库（如 `usart10_telemetry_runtime_send`）**：调用 `n = axon_sample_floats(&g_axon, vals, AXON_MAX_CHANNELS)`，若 `n > 0U` 直接把 `vals` 和 `n` 传给现有发送函数；若需原始整数或自定义二进制封包，调用 `axon_snapshot_slots(&g_axon, slots, max)`。
 {justfloat_block}'''
 
 
 def generate_sdk_files(options: dict | None = None, fallback_settings: dict | None = None) -> dict[str, str]:
     cfg = validate_sdk_options(options, fallback_settings)
-    return {
+    files = {
         'axon_config.h': _render_config_h(cfg),
+    }
+    if cfg['port'] == 'custom':
+        files['axon_port_user.h'] = _render_port_user_h()
+    files.update({
         'axon_telemetry.h': _render_telemetry_h(cfg),
         'axon_telemetry.c': _render_telemetry_c(cfg),
         'axon_build_stamp.c': _render_build_stamp_c(),
         'README_AXON.md': _render_readme(cfg),
-    }
+    })
+    return files
 
 
 def build_sdk_zip(files: dict[str, str]) -> bytes:
@@ -1011,6 +1216,8 @@ def export_sdk_directory(files: dict[str, str], target_dir: str | Path) -> Path:
         if '/' in filename or '\\' in filename or '..' in filename:
             raise ValueError(f'Invalid SDK filename: {filename}')
         dest = out_dir / filename
+        if filename in PRESERVE_EXISTING_FILES and dest.exists():
+            continue
         temp_path = None
         try:
             fd, raw_temp = tempfile.mkstemp(prefix=f'.tmp_{filename}_', dir=out_dir)

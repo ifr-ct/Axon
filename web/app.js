@@ -573,6 +573,7 @@ let sdkFiles = {};
 let sdkRegions = [];
 let sdkRefreshTimer = null;
 let sdkSeq = 0;
+let sdkReady = false;
 
 function parseSdkAddr(text) {
   const cleaned = String(text || '').trim();
@@ -641,7 +642,9 @@ function collectSdkPayload(includeSync = false) {
 function showSdkFile(filename) {
   sdkFile = filename;
   document.querySelectorAll('[data-sdk-file]').forEach((btn) => {
-    btn.classList.toggle('selected', btn.dataset.sdkFile === filename);
+    const exists = btn.dataset.sdkFile in sdkFiles;
+    btn.classList.toggle('hidden', !exists);
+    btn.classList.toggle('selected', exists && btn.dataset.sdkFile === filename);
   });
   const content = sdkFiles[filename] || '';
   $('#sdk-output').value = content;
@@ -661,7 +664,10 @@ function setSdkExportEnabled(enabled) {
 }
 
 async function refreshSdkFiles(syncWorkspace = false) {
+  clearTimeout(sdkRefreshTimer);
   const seq = ++sdkSeq;
+  sdkReady = false;
+  setSdkExportEnabled(false);
   const header = state?.settings?.header || 'AA55';
   const maxCh = Number(state?.settings?.max_channels || 12);
   $('#sdk-protocol-summary').textContent = `帧头 0x${header} · 最大 ${maxCh} 通道 · CRC-16/MODBUS${maxCh > 12 ? '（注意：工作区超过协议契约 12 通道）' : ''}`;
@@ -669,7 +675,6 @@ async function refreshSdkFiles(syncWorkspace = false) {
   try {
     payload = collectSdkPayload(syncWorkspace);
   } catch (error) {
-    setSdkExportEnabled(false);
     setSdkStatus(error.message, true);
     return;
   }
@@ -679,11 +684,14 @@ async function refreshSdkFiles(syncWorkspace = false) {
     if (seq !== sdkSeq) return;
     sdkFiles = result.files || {};
     showSdkFile(sdkFile in sdkFiles ? sdkFile : 'axon_config.h');
+    sdkReady = true;
     setSdkExportEnabled(true);
-    setSdkStatus('已生成 5 个 C99 接入文件，可直接复制或导出到嵌入式工程。');
+    const count = Object.keys(sdkFiles).length;
+    setSdkStatus(`已生成 ${count} 个 C99 接入文件，可直接复制或导出到嵌入式工程。`);
     if (payload.sync_workspace_ram) api('state', {}, true);
   } catch (error) {
     if (seq !== sdkSeq) return;
+    sdkReady = false;
     setSdkExportEnabled(false);
     setSdkStatus(error.message, true);
   }
@@ -691,6 +699,9 @@ async function refreshSdkFiles(syncWorkspace = false) {
 
 function scheduleSdkRefresh() {
   clearTimeout(sdkRefreshTimer);
+  sdkReady = false;
+  setSdkExportEnabled(false);
+  setSdkStatus('配置已变更，正在重新生成…');
   sdkRefreshTimer = setTimeout(() => refreshSdkFiles(false), 180);
 }
 
@@ -721,14 +732,15 @@ function renderSdkGuide() {
         <li><strong>半开区间检查</strong>：<code>[start, end)</code> 必须包含整个变量宽度（<code>addr + width &lt;= end</code> 且防 32 位溢出）。当前工作区：<code>${esc(rangesText || '未设置')}</code>。</li>
         <li><strong>以实际链接脚本为准</strong>：导出库前请核对 Keil <code>.sct</code> / GCC <code>.ld</code> / IAR <code>.icf</code> 与编译输出的 <code>.map</code>，不可套用其他型号 MCU 内存表。</li>
         <li><strong>指纹只算 NUL 前字符串</strong>：<code>g_telemetry_build_stamp</code> 必须为 <code>extern "C"</code> 全局字符数组（非 4 字节整数），仅到首个 <code>'\\0'</code> 计算 CRC32（<code>0xEDB88320</code>）。</li>
-        <li><strong>Keil 关键设置</strong>：右键 <strong><code>axon_build_stamp.c</code></strong> → Options for File → 勾选 <strong>Always Build</strong>，否则增量编译后指纹不会随地址漂移更新。</li>
+        <li><strong>增量构建强制刷新指纹</strong>：严禁复用旧 <code>axon_build_stamp.o</code>，否则地址变化后旧帧仍会通过校验。Keil 勾选 <strong>Always Build</strong>；CMake/Make 需配置 <code>.PHONY</code>/<code>PRE_BUILD</code> 强制重编或传入 <code>-DAXON_BUILD_STAMP</code>；IAR 在 Pre-build 删除旧 <code>.o</code>。</li>
       </ul>
     </article>
     <article class="sdk-guide-card">
       <h3>03 / 裸机、FreeRTOS 与 Plotter 去重坑</h3>
       <ul>
-        <li><strong>ISR 只喂 RingBuffer</strong>：UART DMA+IDLE / 中断回调只调 <code>axon_rx_push()</code>，解帧 <code>axon_poll()</code> 放主循环或任务。</li>
-        <li><strong>500ms 帧间超时</strong>：WiFi/串口分包可能产生间隔，超时自动丢弃半帧残包；孤立 <code>0xAA</code> 首字节会保留以防截断下一帧。</li>
+        <li><strong>ISR 只喂 RingBuffer</strong>：UART DMA+IDLE / 中断回调只调 <code>axon_rx_push_at()</code>（推荐传接收时间戳，或无时钟时调 <code>axon_rx_push()</code>），解帧 <code>axon_poll()</code> 放主循环或任务。</li>
+        <li><strong>500ms 帧间超时与滑动重同步</strong>：按接收时间判断超时；超时仅丢弃过期残帧并滑动重同步，保留紧跟其后的完整短帧。</li>
+        <li><strong>自定义 RTOS 锁保护</strong>：自定义模式未在 <code>axon_port_user.h</code> 定义锁宏时编译期直接 <code>#error</code> 阻断；重导出到同一目录不会覆盖手工配置的 <code>axon_port_user.h</code>。</li>
         <li><strong>重复地址去重坑</strong>：若两通道选同一变量，直接传指针给去重 Plotter 会丢通道。<code>axon_sample_floats()</code> 已先把值复制到独立 <code>float[]</code> 再返回。</li>
         <li><strong>只读与原子切换</strong>：先全部写入 staging 表，全部校验通过再进临界区一次性替换活跃槽位；任何错误保留原配置。</li>
       </ul>
@@ -736,7 +748,7 @@ function renderSdkGuide() {
     <article class="sdk-guide-card">
       <h3>04 / 已有私有串口协议库时如何适配</h3>
       <ul>
-        <li><strong>已有私有拆包/路由器</strong>：无需再跑 RingBuffer，直接把切出的整帧传入 <code>axon_apply_frame(&g_axon, frame, len)</code> 完成校验与槽位切换。</li>
+        <li><strong>已有私有拆包/路由器（必须任务上下文）</strong>：无需再跑 RingBuffer，直接把切出的整帧传入 <code>axon_apply_frame(&g_axon, frame, len)</code>。<strong>注意：该函数内部调用临界区（FreeRTOS 为 <code>taskENTER_CRITICAL()</code>），严禁在 UART/DMA ISR 中调用</strong>；若私有拆包器在 ISR 中切帧，请先投递到任务再调用。</li>
         <li><strong>共用串口防冲突</strong>：在「协议设置」把帧头改掉避开私有帧头；私有路由器识别到 Axon 帧头时转发给 Axon 即可。</li>
         <li><strong>复用私有发送库（如 <code>usart10_telemetry_runtime_send</code>）</strong>：直接把 <code>axon_sample_floats()</code> 输出数组传给私有发送函数；若需原始整数封包改用 <code>axon_snapshot_slots()</code>。</li>
       </ul>
@@ -829,6 +841,7 @@ $('#sdk-timeout').addEventListener('input', scheduleSdkRefresh);
 });
 
 $('#sdk-copy-file').onclick = async () => {
+  if (!sdkReady) return;
   const preview = $('#sdk-output');
   preview.focus();
   preview.select();
@@ -875,7 +888,8 @@ async function exportSdkToDirectory(directory = '') {
   const result = await request('sdk_export_dir', payload);
   if (result.cancelled) return;
   if (payload.sync_workspace_ram) api('state', {}, true);
-  setSdkStatus(`已导出 ${result.file_count} 个文件至 ${result.exported_dir}`);
+  const preservedNote = result.preserved?.length ? `（已保留 ${result.preserved.join(', ')}）` : '';
+  setSdkStatus(`已导出 ${result.file_count} 个文件至 ${result.exported_dir}${preservedNote}`);
   toast(`已导出到 ${result.exported_dir}`);
 }
 

@@ -121,6 +121,7 @@
           <div class="sdk-file-bar">
             <div class="sdk-file-tabs" role="tablist" aria-label="生成文件预览">
               <button type="button" class="selected" data-sdk-file="axon_config.h">axon_config.h</button>
+              <button type="button" class="hidden" data-sdk-file="axon_port_user.h">axon_port_user.h</button>
               <button type="button" data-sdk-file="axon_telemetry.h">axon_telemetry.h</button>
               <button type="button" data-sdk-file="axon_telemetry.c">axon_telemetry.c</button>
               <button type="button" data-sdk-file="axon_build_stamp.c">axon_build_stamp.c</button>
@@ -147,7 +148,7 @@
   <dialog id="sdk-dir-dialog">
     <form id="sdk-dir-form">
       <h2>导出固件接入库到文件夹</h2>
-      <p class="muted tiny">将在指定目录下生成 <code>axon/</code> 子目录并原子写入全部 5 个接入文件。</p>
+      <p class="muted tiny">将在指定目录下生成 <code>axon/</code> 子目录并原子写入接入文件（若已存在 <code>axon_port_user.h</code> 将自动保留）。</p>
       <label>目标文件夹路径<input id="sdk-dir-path" required placeholder="D:\Projects\WheelLeg\Core"></label>
       <div class="dialog-actions">
         <button id="cancel-sdk-dir" type="button" class="text-btn">取消</button>

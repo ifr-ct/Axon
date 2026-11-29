@@ -39,10 +39,13 @@ class SdkGeneratorTests(unittest.TestCase):
                     'include_justfloat': True,
                     'enable_cmd_reset': True,
                 })
-                self.assertEqual(
-                    set(files.keys()),
-                    {'axon_config.h', 'axon_telemetry.h', 'axon_telemetry.c', 'axon_build_stamp.c', 'README_AXON.md'},
-                )
+                expected_files = {
+                    'axon_config.h', 'axon_telemetry.h', 'axon_telemetry.c',
+                    'axon_build_stamp.c', 'README_AXON.md',
+                }
+                if port == 'custom':
+                    expected_files.add('axon_port_user.h')
+                self.assertEqual(set(files.keys()), expected_files)
                 cfg = files['axon_config.h']
                 self.assertIn(expected_macro, cfg)
                 self.assertIn('#define AXON_FRAME_HEADER_0         0x12U', cfg)
@@ -50,8 +53,17 @@ class SdkGeneratorTests(unittest.TestCase):
                 self.assertIn('#define AXON_MAX_CHANNELS           8U', cfg)
                 self.assertIn('0x20000000UL, 0x2001FFFFUL', cfg)
                 self.assertNotIn('*/ bad', cfg)
+                self.assertNotIn('__get_PRIMASK', cfg)
+                self.assertIn('__asm("primask")', cfg)
                 self.assertIn('axon_pack_justfloat', files['axon_telemetry.h'])
+                self.assertIn('axon_rx_push_at', files['axon_telemetry.h'])
+                self.assertIn('Never call from an ISR', files['axon_telemetry.h'])
                 self.assertIn('AXON_CMD_RESET_DEFAULT', files['axon_telemetry.c'])
+                self.assertIn('AXON_BUILD_STAMP', files['axon_build_stamp.c'])
+                self.assertIn('CMake', files['README_AXON.md'])
+                self.assertIn('Makefile', files['README_AXON.md'])
+                self.assertIn('IAR', files['README_AXON.md'])
+                self.assertIn('严禁在 UART/DMA ISR 中直接调用', files['README_AXON.md'])
 
     def test_end_at_4gb_boundary_and_invalid_options(self):
         cfg = validate_sdk_options({
@@ -96,6 +108,18 @@ class SdkGeneratorTests(unittest.TestCase):
             for name, content in files.items():
                 self.assertEqual((out_dir / name).read_text(encoding='utf-8'), content)
 
+        # Custom RTOS mode must preserve user-edited axon_port_user.h across re-exports
+        with tempfile.TemporaryDirectory() as directory:
+            custom_files = generate_sdk_files({'port': 'custom', 'header': 'AA55'})
+            out_dir = export_sdk_directory(custom_files, directory)
+            user_port = out_dir / 'axon_port_user.h'
+            custom_lock = '#define AXON_LOCK_DECLARE() int my_lock = 0\n#define AXON_LOCK_ENTER() (void)my_lock\n#define AXON_LOCK_EXIT() (void)my_lock\n'
+            user_port.write_text(custom_lock, encoding='utf-8')
+            updated_files = generate_sdk_files({'port': 'custom', 'header': 'BB66'})
+            export_sdk_directory(updated_files, directory)
+            self.assertEqual(user_port.read_text(encoding='utf-8'), custom_lock)
+            self.assertIn('0xBBU', (out_dir / 'axon_config.h').read_text(encoding='utf-8'))
+
     def test_bridge_sdk_actions_and_optional_sync(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -115,15 +139,32 @@ class SdkGeneratorTests(unittest.TestCase):
                 with zipfile.ZipFile(io.BytesIO(raw), 'r') as zf:
                     self.assertIn('axon/axon_config.h', zf.namelist())
 
+                # Verify SDK actions dispatch through Bridge._action per repository convention
+                direct = bridge._action('sdk_generate', {'port': 'bare_metal'})
+                self.assertIn('axon_config.h', direct['files'])
+
                 export_res = bridge.call('sdk_export_dir', {
                     'directory': str(root / 'fw'),
+                    'port': 'custom',
                     'ram_regions': [{'name': 'DTCM', 'start': 0x20000000, 'end': 0x20008000}],
                     'sync_workspace_ram': True,
                 })
-                self.assertEqual(export_res['file_count'], 5)
+                self.assertEqual(export_res['file_count'], 6)
+                self.assertEqual(export_res['preserved'], [])
                 self.assertTrue((root / 'fw' / 'axon' / 'axon_telemetry.c').is_file())
                 self.assertEqual(bridge.settings['ranges'], [[0x20000000, 0x20008000]])
                 self.assertTrue(bridge.dirty)
+
+                # Re-exporting custom mode preserves axon_port_user.h and reports it
+                port_user = root / 'fw' / 'axon' / 'axon_port_user.h'
+                port_user.write_text('/* custom rtos lock */\n', encoding='utf-8')
+                re_export = bridge.call('sdk_export_dir', {
+                    'directory': str(root / 'fw'),
+                    'port': 'custom',
+                    'ram_regions': [{'name': 'DTCM', 'start': 0x20000000, 'end': 0x20008000}],
+                })
+                self.assertEqual(re_export['preserved'], ['axon_port_user.h'])
+                self.assertEqual(port_user.read_text(encoding='utf-8'), '/* custom rtos lock */\n')
 
                 # Native folder dialog cancel path
                 fake_webview = SimpleNamespace(FileDialog=SimpleNamespace(FOLDER=30))
@@ -157,20 +198,88 @@ class SdkGeneratorTests(unittest.TestCase):
                 root / 'sdk',
             )
 
-            # Also ensure custom RTOS mode compiles cleanly with -std=c99 -Wall -Wextra -Werror.
+            # Custom RTOS mode MUST fail-closed without lock macros in axon_port_user.h
             custom_dir = export_sdk_directory(
                 generate_sdk_files({
                     'port': 'custom',
+                    'max_channels': 255,
+                    'rx_ring_size': 2048,
                     'ram_regions': [{'name': 'TEST_SRAM', 'start': 0x20000000, 'end': 0x20001000}],
                 }),
                 root / 'sdk_custom',
             )
+            custom_fail = subprocess.run(
+                [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(custom_dir),
+                 '-c', str(custom_dir / 'axon_telemetry.c'), '-o', str(root / 'custom_fail.o')],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(custom_fail.returncode, 0, 'custom port without lock macros should fail compilation')
+            self.assertIn('AXON_PORT_CUSTOM requires', custom_fail.stderr)
+
+            # Providing custom RTOS lock macros in axon_port_user.h compiles cleanly even at 255 channels
+            (custom_dir / 'axon_port_user.h').write_text(
+                '#ifndef AXON_PORT_USER_H\n#define AXON_PORT_USER_H\n'
+                '#define AXON_LOCK_DECLARE() uint32_t custom_irq_ = 0U\n'
+                '#define AXON_LOCK_ENTER() do { custom_irq_ = 1U; } while (0)\n'
+                '#define AXON_LOCK_EXIT() do { (void)custom_irq_; } while (0)\n'
+                '#endif\n',
+                encoding='utf-8',
+            )
             custom_compile = subprocess.run(
                 [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(custom_dir),
-                 '-c', str(custom_dir / 'axon_telemetry.c'), '-o', str(root / 'custom.o')],
+                 '-c', str(custom_dir / 'axon_telemetry.c'), '-o', str(root / 'custom_255.o')],
                 capture_output=True, text=True,
             )
             self.assertEqual(custom_compile.returncode, 0, custom_compile.stderr)
+
+            # Bare-metal 255 channels strict GCC compile check (-Werror=type-limits)
+            bm255_dir = export_sdk_directory(
+                generate_sdk_files({
+                    'port': 'bare_metal',
+                    'max_channels': 255,
+                    'rx_ring_size': 2048,
+                    'ram_regions': [{'name': 'TEST_SRAM', 'start': 0x20000000, 'end': 0x20001000}],
+                }),
+                root / 'sdk_bm255',
+            )
+            bm255_compile = subprocess.run(
+                [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(bm255_dir),
+                 '-c', str(bm255_dir / 'axon_telemetry.c'), '-o', str(root / 'bm_255.o')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(bm255_compile.returncode, 0, bm255_compile.stderr)
+
+            # FreeRTOS 255 channels strict GCC compile check with stub FreeRTOS headers
+            frtos_dir = export_sdk_directory(
+                generate_sdk_files({
+                    'port': 'freertos',
+                    'max_channels': 255,
+                    'rx_ring_size': 2048,
+                    'ram_regions': [{'name': 'TEST_SRAM', 'start': 0x20000000, 'end': 0x20001000}],
+                }),
+                root / 'sdk_frtos255',
+            )
+            (frtos_dir / 'FreeRTOS.h').write_text('/* stub */\n', encoding='utf-8')
+            (frtos_dir / 'task.h').write_text(
+                'static inline void taskENTER_CRITICAL(void) {}\n'
+                'static inline void taskEXIT_CRITICAL(void) {}\n',
+                encoding='utf-8',
+            )
+            frtos_compile = subprocess.run(
+                [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(frtos_dir),
+                 '-c', str(frtos_dir / 'axon_telemetry.c'), '-o', str(root / 'frtos_255.o')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(frtos_compile.returncode, 0, frtos_compile.stderr)
+
+            # Verify -DAXON_BUILD_STAMP override compiles cleanly
+            stamp_compile = subprocess.run(
+                [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(sdk_dir),
+                 '-DAXON_BUILD_STAMP="build-override-42"',
+                 '-c', str(sdk_dir / 'axon_build_stamp.c'), '-o', str(root / 'stamp_override.o')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(stamp_compile.returncode, 0, stamp_compile.stderr)
 
             (sdk_dir / 'test_map.h').write_text(
                 '#include <stdint.h>\n'
@@ -206,7 +315,7 @@ static size_t read_hex_arg(const char *hex, uint8_t *out) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 7);
+    assert(argc == 8);
     assert(axon_crc16_modbus((const uint8_t *)"123456789", 9U) == 0x4B37U);
 
     put_f32(0x00U, 1.5f);
@@ -222,18 +331,19 @@ int main(int argc, char **argv) {
     uint32_t fp = ctx.stats.fw_fingerprint;
     printf("FP=%08X\n", (unsigned)fp);
 
-    uint8_t valid1[128], bad_crc[128], bad_ram[128], unaligned[128], bad_n0[128], reset_frame[128];
+    uint8_t valid1[128], bad_crc[128], bad_ram[128], unaligned[128], bad_n0[128], reset_frame[128], short_frame[128];
     size_t l_valid1 = read_hex_arg(argv[1], valid1);
     size_t l_bad_crc = read_hex_arg(argv[2], bad_crc);
     size_t l_bad_ram = read_hex_arg(argv[3], bad_ram);
     size_t l_unaligned = read_hex_arg(argv[4], unaligned);
     size_t l_bad_n0 = read_hex_arg(argv[5], bad_n0);
     size_t l_reset = read_hex_arg(argv[6], reset_frame);
+    size_t l_short = read_hex_arg(argv[7], short_frame);
 
     /* Patch real firmware fingerprint into frames that expect matching fingerprint + fix CRC */
-    uint8_t *to_patch[5] = { valid1, bad_ram, unaligned, bad_n0, reset_frame };
-    size_t lens[5] = { l_valid1, l_bad_ram, l_unaligned, l_bad_n0, l_reset };
-    for (int k = 0; k < 5; ++k) {
+    uint8_t *to_patch[6] = { valid1, bad_ram, unaligned, bad_n0, reset_frame, short_frame };
+    size_t lens[6] = { l_valid1, l_bad_ram, l_unaligned, l_bad_n0, l_reset, l_short };
+    for (int k = 0; k < 6; ++k) {
         to_patch[k][3] = (uint8_t)(fp & 0xFFU);
         to_patch[k][4] = (uint8_t)((fp >> 8U) & 0xFFU);
         to_patch[k][5] = (uint8_t)((fp >> 16U) & 0xFFU);
@@ -291,6 +401,55 @@ int main(int argc, char **argv) {
     assert(axon_poll(&ctx, 1600U) == 1U); /* gap 600ms > 500ms */
     assert(ctx.stats.frames_ok == 2U);
 
+    /* 3b. Late poll after timely RX (with axon_rx_push_at): tail arrives at +100ms, polled at +700ms */
+    axon_rx_push_at(&ctx, short_frame, 6U, 2000U);
+    assert(axon_poll(&ctx, 2000U) == 0U);
+    assert(ctx.frame_len == 6U);
+    axon_rx_push_at(&ctx, short_frame + 6U, l_short - 6U, 2100U);
+    assert(axon_poll(&ctx, 2700U) == 1U);
+    assert(ctx.stats.frames_ok == 3U);
+    assert(ctx.stats.active_channels == 1U);
+
+    /* 3c. Late poll even with non-timestamped axon_rx_push: complete frame in ring must still decode */
+    axon_rx_push(&ctx, valid1, 10U);
+    assert(axon_poll(&ctx, 3000U) == 0U);
+    assert(ctx.frame_len == 10U);
+    axon_rx_push(&ctx, valid1 + 10U, l_valid1 - 10U);
+    assert(axon_poll(&ctx, 3700U) == 1U);
+    assert(ctx.stats.frames_ok == 4U);
+    assert(ctx.stats.active_channels == 8U);
+
+    /* 3d. Multi-chunk timely RX with delayed intermediate poll (axon_rx_push_at tracks RX time) */
+    axon_rx_push_at(&ctx, short_frame, 5U, 4000U);
+    assert(axon_poll(&ctx, 4000U) == 0U);
+    axon_rx_push_at(&ctx, short_frame + 5U, 5U, 4350U);
+    assert(axon_poll(&ctx, 4650U) == 0U); /* 4650 - 4000 > 500, but chunk 2 arrived at 4350 (gap 350ms, idle 300ms) */
+    assert(ctx.frame_len == 10U);
+    axon_rx_push_at(&ctx, short_frame + 10U, l_short - 10U, 4750U);
+    assert(axon_poll(&ctx, 4760U) == 1U);
+    assert(ctx.stats.frames_ok == 5U);
+    assert(ctx.stats.active_channels == 1U);
+
+    /* 3e. Truncated long frame (N=8, expects 50B) + immediate complete short frame (N=1, 15B):
+     * timeout must resync and decode the trailing complete short frame rather than wiping frame_buf. */
+    axon_rx_push_at(&ctx, valid1, 15U, 5000U);
+    axon_rx_push_at(&ctx, short_frame, l_short, 5010U);
+    assert(axon_poll(&ctx, 5020U) == 0U); /* waiting for 50B of truncated N=8 frame */
+    assert(ctx.frame_len == (uint16_t)(15U + l_short));
+    assert(axon_poll(&ctx, 5600U) == 1U); /* timeout resync rescues trailing short_frame! */
+    assert(ctx.frame_len == 0U);
+    assert(ctx.stats.frames_ok == 6U);
+    assert(ctx.stats.active_channels == 1U);
+
+    /* 3f. Truncated long frame (8B with N=8) followed after timeout by complete short frame (15B) */
+    axon_rx_push_at(&ctx, valid1, 8U, 6000U);
+    assert(axon_poll(&ctx, 6000U) == 0U);
+    assert(ctx.frame_len == 8U);
+    axon_rx_push_at(&ctx, short_frame, l_short, 6600U);
+    assert(axon_poll(&ctx, 6600U) == 1U);
+    assert(ctx.frame_len == 0U);
+    assert(ctx.stats.frames_ok == 7U);
+
     /* 4. Cmd=0x00 reset */
     assert(axon_apply_frame(&ctx, reset_frame, l_reset) == AXON_ERR_NONE);
     assert(axon_sample_floats(&ctx, vals, AXON_MAX_CHANNELS) == 0U);
@@ -334,10 +493,11 @@ int main(int argc, char **argv) {
             bad_n0 = bad_n0_body + struct.pack('<H', crc16(bad_n0_body))
             reset_body = b'\xaa\x55\x00\x00\x00\x00\x00'
             reset_frame = reset_body + struct.pack('<H', crc16(reset_body))
+            short_frame = encode([ChannelSlot(0x20000000, 0)], 0, ranges=[(0x20000000, 0x20001000)])
 
             run_res = subprocess.run(
                 [str(exe_path), valid1.hex(), bad_crc.hex(), bad_ram.hex(),
-                 unaligned.hex(), bad_n0.hex(), reset_frame.hex()],
+                 unaligned.hex(), bad_n0.hex(), reset_frame.hex(), short_frame.hex()],
                 capture_output=True, text=True,
             )
             self.assertEqual(run_res.returncode, 0, run_res.stderr + '\n' + run_res.stdout)

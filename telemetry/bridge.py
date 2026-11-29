@@ -9,7 +9,13 @@ import threading
 from .parser import demo, parse_firmware
 from .onboarding import generate_prompt
 from .protocol import ChannelSlot, RAM_RANGES, in_ram
-from .sdk_generator import build_sdk_zip, export_sdk_directory, generate_sdk_files, validate_sdk_options
+from .sdk_generator import (
+    PRESERVE_EXISTING_FILES,
+    build_sdk_zip,
+    export_sdk_directory,
+    generate_sdk_files,
+    validate_sdk_options,
+)
 from .storage import (LEGACY_WORKSPACE_SUFFIX, WORKSPACE_SUFFIX, Storage, default_workspace,
                       relative_firmware_path)
 from .transports import ProxyConfig, SerialConfig, TCPClientConfig, TransportManager, list_serial_ports
@@ -409,6 +415,39 @@ class Bridge:
             self.firmware_revision += 1
             self.persist()
 
+    def _sdk_action(self, action, data):
+        normalized = validate_sdk_options(data, self.settings)
+        files = generate_sdk_files(normalized, self.settings)
+        if action == 'sdk_generate':
+            self._sdk_sync_ram(normalized, data)
+            return {'files': files, 'options': normalized}
+        if action == 'sdk_export_zip':
+            self._sdk_sync_ram(normalized, data)
+            return {'filename': 'axon_firmware_sdk.zip',
+                    'data_base64': base64.b64encode(build_sdk_zip(files)).decode('ascii')}
+        if action == 'sdk_export_dir':
+            directory = str(data.get('directory', '')).strip()
+            if not directory:
+                if not self.window:
+                    raise ValueError('浏览器模式下请输入本地导出目录路径，或改用“下载 ZIP”。')
+                import webview
+                result = self.window.create_file_dialog(webview.FileDialog.FOLDER)
+                directory = result[0] if isinstance(result, (tuple, list)) and result else (result or '')
+                if not directory:
+                    return {'cancelled': True}
+            base = Path(directory).expanduser().resolve()
+            out_preview = base if base.name.lower() == 'axon' else (base / 'axon')
+            preserved = sorted(name for name in files if name in PRESERVE_EXISTING_FILES and (out_preview / name).exists())
+            out_dir = export_sdk_directory(files, directory)
+            self._sdk_sync_ram(normalized, data)
+            return {
+                'exported_dir': str(out_dir),
+                'file_count': len(files),
+                'files': sorted(files.keys()),
+                'preserved': preserved,
+            }
+        raise ValueError('Unknown action.')
+
     def call(self, action, data=None):
         with self.lock:
             try:
@@ -417,39 +456,12 @@ class Bridge:
                     return {'prompt': generate_prompt(data.get('kind', 'firmware'), self.snapshot(),
                                                      project=data.get('project', ''), mcu=data.get('mcu', ''),
                                                      link=data.get('link', ''), include_context=data.get('include_context', True))}
-                if action == 'sdk_generate':
-                    payload_data = data or {}
-                    normalized = validate_sdk_options(payload_data, self.settings)
-                    files = generate_sdk_files(normalized, self.settings)
-                    self._sdk_sync_ram(normalized, payload_data)
-                    return {'files': files, 'options': normalized}
-                if action == 'sdk_export_zip':
-                    payload_data = data or {}
-                    normalized = validate_sdk_options(payload_data, self.settings)
-                    files = generate_sdk_files(normalized, self.settings)
-                    self._sdk_sync_ram(normalized, payload_data)
-                    return {'filename': 'axon_firmware_sdk.zip',
-                            'data_base64': base64.b64encode(build_sdk_zip(files)).decode('ascii')}
-                if action == 'sdk_export_dir':
-                    payload_data = data or {}
-                    normalized = validate_sdk_options(payload_data, self.settings)
-                    files = generate_sdk_files(normalized, self.settings)
-                    directory = str(payload_data.get('directory', '')).strip()
-                    if not directory:
-                        if not self.window:
-                            raise ValueError('浏览器模式下请输入本地导出目录路径，或改用“下载 ZIP”。')
-                        import webview
-                        result = self.window.create_file_dialog(webview.FileDialog.FOLDER)
-                        directory = result[0] if isinstance(result, (tuple, list)) and result else (result or '')
-                        if not directory:
-                            return {'cancelled': True}
-                    out_dir = export_sdk_directory(files, directory)
-                    self._sdk_sync_ram(normalized, payload_data)
-                    return {'exported_dir': str(out_dir), 'file_count': len(files), 'files': sorted(files.keys())}
                 if action == 'serial_ports':
                     return {'ports': list_serial_ports()}
                 payload_data = data or {}
-                self._action(action, payload_data)
+                custom_response = self._action(action, payload_data)
+                if custom_response is not None:
+                    return custom_response
                 return self.snapshot(known_firmware_revision=payload_data.get('firmware_revision') if action == 'state' else None)
             except Exception as error:
                 return {'request_error': str(error)}
@@ -457,6 +469,8 @@ class Bridge:
     def _action(self, action, data):
         if action.startswith('workspace_'):
             return self._workspace_action(action, data)
+        if action.startswith('sdk_'):
+            return self._sdk_action(action, data)
         if action == 'state':
             return
         if action == 'demo':
