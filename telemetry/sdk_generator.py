@@ -261,6 +261,7 @@ extern "C" {{
 #define AXON_CMD_RESET_DEFAULT 0x00U
 #define AXON_CMD_SET_SLOTS     0x01U
 #define AXON_MAX_FRAME_LEN     (10U + 5U * AXON_MAX_CHANNELS)
+#define AXON_RX_GAP_SLOTS      16U
 
 /* Defined in axon_build_stamp.c; mark only that file Always Build in Keil. */
 extern const char g_telemetry_build_stamp[];
@@ -317,6 +318,9 @@ typedef struct {{
     uint8_t rx_ring[AXON_RX_RING_SIZE];
     volatile uint16_t rx_head;
     volatile uint16_t rx_tail;
+    uint16_t rx_gap_pos[AXON_RX_GAP_SLOTS];
+    volatile uint8_t rx_gap_head;
+    volatile uint8_t rx_gap_tail;
     volatile uint32_t rx_first_push_ms;
     volatile uint32_t rx_last_push_ms;
     volatile uint8_t rx_has_push_time;
@@ -711,6 +715,18 @@ static size_t axon_rx_push_impl(axon_ctx_t *ctx, const uint8_t *data, size_t len
     avail = (uint16_t)(AXON_RX_RING_SIZE - used);
 
     take = (len < (size_t)avail) ? len : (size_t)avail;
+    if (take > 0U && has_time != 0U && used > 0U && ctx->rx_has_push_time != 0U &&
+        axon_elapsed_gt(rx_ms, ctx->rx_last_push_ms, ctx->frame_timeout_ms, NULL)) {{
+        uint8_t gap_used = (uint8_t)(ctx->rx_gap_head - ctx->rx_gap_tail);
+        if (gap_used >= AXON_RX_GAP_SLOTS) {{
+            ctx->stats.rx_overflow_bytes += (uint32_t)len;
+            return 0U;
+        }}
+        ctx->rx_gap_pos[ctx->rx_gap_head & (AXON_RX_GAP_SLOTS - 1U)] = head;
+        AXON_COMPILER_BARRIER();
+        ctx->rx_gap_head = (uint8_t)(ctx->rx_gap_head + 1U);
+    }}
+
     for (i = 0U; i < take; ++i) {{
         ctx->rx_ring[(uint16_t)(head + i) & mask] = data[i];
     }}
@@ -750,12 +766,14 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
     uint16_t head;
     uint16_t tail;
     uint16_t pending;
+    uint8_t gap_head;
+    uint8_t gap_tail;
     uint16_t decoded = 0U;
-    uint16_t stale_bytes = 0U;
     uint8_t has_push_time = 0U;
     uint32_t first_push_ms = now_ms;
     uint32_t last_push_ms = now_ms;
     const uint16_t mask = (uint16_t)(AXON_RX_RING_SIZE - 1U);
+    const uint8_t gap_mask = (uint8_t)(AXON_RX_GAP_SLOTS - 1U);
 
     if (ctx == NULL) {{
         return 0U;
@@ -763,6 +781,9 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
 
     head = ctx->rx_head;
     tail = ctx->rx_tail;
+    AXON_COMPILER_BARRIER();
+    gap_head = ctx->rx_gap_head;
+    gap_tail = ctx->rx_gap_tail;
     AXON_COMPILER_BARRIER();
     pending = (uint16_t)(head - tail);
     if (pending > 0U) {{
@@ -781,14 +802,14 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
             ctx->stats.max_gap_ms = gap_ms;
         }}
         if (timed_out) {{
-            stale_bytes = ctx->frame_len;
+            decoded += axon_timeout_resync(ctx, ctx->frame_len);
+            if (ctx->frame_len == 0U) {{
+                ctx->has_rx_time = 0U;
+            }}
         }}
     }}
 
     if (pending == 0U) {{
-        if (stale_bytes > 0U) {{
-            decoded += axon_timeout_resync(ctx, stale_bytes);
-        }}
         if (ctx->frame_len == 0U) {{
             ctx->has_rx_time = 0U;
         }}
@@ -796,24 +817,38 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
     }}
 
     while (pending > 0U) {{
-        uint16_t room = (uint16_t)(sizeof(ctx->frame_buf) - ctx->frame_len);
+        uint16_t limit = pending;
+        uint16_t room;
         uint16_t take;
-        uint16_t before;
-        uint16_t consumed;
         uint16_t i;
 
+        if (gap_tail != gap_head) {{
+            uint16_t gap_pos = ctx->rx_gap_pos[gap_tail & gap_mask];
+            uint16_t dist = (uint16_t)(gap_pos - tail);
+            if (dist == 0U) {{
+                gap_tail = (uint8_t)(gap_tail + 1U);
+                AXON_COMPILER_BARRIER();
+                ctx->rx_gap_tail = gap_tail;
+                if (ctx->frame_len > 0U) {{
+                    decoded += axon_timeout_resync(ctx, ctx->frame_len);
+                }}
+                continue;
+            }}
+            if (dist < limit) {{
+                limit = dist;
+            }}
+        }}
+
+        room = (uint16_t)(sizeof(ctx->frame_buf) - ctx->frame_len);
         if (room == 0U) {{
-            before = ctx->frame_len;
             decoded += axon_drain_frames(ctx);
             if (ctx->frame_len == sizeof(ctx->frame_buf)) {{
                 axon_discard_bytes(ctx, 1U);
             }}
-            consumed = (uint16_t)(before - ctx->frame_len);
-            stale_bytes = (consumed >= stale_bytes) ? 0U : (uint16_t)(stale_bytes - consumed);
             continue;
         }}
 
-        take = (pending < room) ? pending : room;
+        take = (limit < room) ? limit : room;
         for (i = 0U; i < take; ++i) {{
             ctx->frame_buf[ctx->frame_len + i] = ctx->rx_ring[(uint16_t)(tail + i) & mask];
         }}
@@ -824,14 +859,7 @@ uint16_t axon_poll(axon_ctx_t *ctx, uint32_t now_ms)
         AXON_COMPILER_BARRIER();
         ctx->rx_tail = tail;
 
-        before = ctx->frame_len;
         decoded += axon_drain_frames(ctx);
-        consumed = (uint16_t)(before - ctx->frame_len);
-        stale_bytes = (consumed >= stale_bytes) ? 0U : (uint16_t)(stale_bytes - consumed);
-    }}
-
-    if (stale_bytes > 0U && ctx->frame_len > 0U) {{
-        decoded += axon_timeout_resync(ctx, stale_bytes);
     }}
 
     if (ctx->frame_len > 0U) {{
@@ -1075,9 +1103,15 @@ def _render_build_stamp_c() -> str:
  * in an incremental build lets stale frames pass fingerprint validation!
  *
  * - Keil MDK: Right-click axon_build_stamp.c -> Options for File -> check "Always Build".
- * - CMake/Ninja/Make: Force-rebuild this object or pass -DAXON_BUILD_STAMP="\\"<unique-id>\\"".
+ * - CMake (Ninja / Make / VS): Use add_custom_command(OUTPUT axon_stamp.force axon_stamp.h ...)
+ *   with OBJECT_DEPENDS and -DAXON_BUILD_STAMP_HEADER="axon_stamp.h" (do NOT use PRE_BUILD,
+ *   which runs as PRE_LINK after compilation on Ninja/Make!).
+ * - Makefile / ARM-GCC: Make axon_build_stamp.o depend on a .PHONY FORCE target or pass -DAXON_BUILD_STAMP.
  * - IAR EWARM: Delete axon_build_stamp.o in Pre-build command line before each build.
  */
+#ifdef AXON_BUILD_STAMP_HEADER
+#include AXON_BUILD_STAMP_HEADER
+#endif
 #ifndef AXON_BUILD_STAMP
 #define AXON_BUILD_STAMP __DATE__ " " __TIME__
 #endif
@@ -1140,7 +1174,23 @@ if (tx_len > 0U) {
 2. **关键（防增量构建沿用旧指纹）**：每次重新链接固件都必须重新编译 `axon_build_stamp.c`，否则复用旧 `axon_build_stamp.o` 会导致变量地址已变化但指纹不变、旧配置帧仍通过校验：
    - **Keil MDK**：右键 `axon_build_stamp.c` → *Options for File* → 勾选 **Always Build**。
    - **Makefile / ARM-GCC**：让 `axon_build_stamp.o` 依赖 `.PHONY`（`FORCE`），或每次链接传入 `-DAXON_BUILD_STAMP="\\"$(BUILD_ID)\\""`。
-   - **CMake / Ninja**：通过 `add_custom_target` 在 `PRE_BUILD` 阶段更新戳文件或强制重编 `axon_build_stamp.c`（也可通过编译宏 `-DAXON_BUILD_STAMP` 注入唯一构建号/时间戳）。
+   - **CMake / Ninja / Make / VS**：**切勿使用 `add_custom_command(... PRE_BUILD)`**（Ninja 与 Makefile 会把 `PRE_BUILD` 当作 `PRE_LINK`，在源文件编译**之后**才执行，导致复用旧 `axon_build_stamp.o`）。请改用“永不存在的 sentinel 输出 + 生成头文件”确保编译前强制刷新：
+     ```cmake
+     # gen_axon_stamp.cmake:
+     #   string(TIMESTAMP _ts "%Y-%m-%d %H:%M:%S" UTC)
+     #   file(WRITE "${{STAMP_OUT}}" "#define AXON_BUILD_STAMP \"${{_ts}}\"\n")
+     set(AXON_STAMP_H "${{CMAKE_CURRENT_BINARY_DIR}}/axon_stamp.h")
+     add_custom_command(
+         OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/axon_stamp.force" "${{AXON_STAMP_H}}"
+         COMMAND ${{CMAKE_COMMAND}} -DSTAMP_OUT=${{AXON_STAMP_H}} -P ${{CMAKE_CURRENT_SOURCE_DIR}}/gen_axon_stamp.cmake
+         COMMENT "Refreshing Axon build stamp"
+     )
+     set_source_files_properties(axon/axon_build_stamp.c PROPERTIES
+         OBJECT_DEPENDS "${{AXON_STAMP_H}}"
+         COMPILE_DEFINITIONS "AXON_BUILD_STAMP_HEADER=\"axon_stamp.h\""
+     )
+     target_include_directories(your_firmware PRIVATE "${{CMAKE_CURRENT_BINARY_DIR}}")
+     ```
    - **IAR EWARM**：在 *Pre-build command line* 删除旧 `axon_build_stamp.o`。{custom_note}
 
 ## 3. 接入示例

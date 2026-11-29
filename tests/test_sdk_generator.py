@@ -60,7 +60,10 @@ class SdkGeneratorTests(unittest.TestCase):
                 self.assertIn('Never call from an ISR', files['axon_telemetry.h'])
                 self.assertIn('AXON_CMD_RESET_DEFAULT', files['axon_telemetry.c'])
                 self.assertIn('AXON_BUILD_STAMP', files['axon_build_stamp.c'])
+                self.assertIn('AXON_BUILD_STAMP_HEADER', files['axon_build_stamp.c'])
                 self.assertIn('CMake', files['README_AXON.md'])
+                self.assertIn('axon_stamp.force', files['README_AXON.md'])
+                self.assertIn('切勿使用 `add_custom_command(... PRE_BUILD)`', files['README_AXON.md'])
                 self.assertIn('Makefile', files['README_AXON.md'])
                 self.assertIn('IAR', files['README_AXON.md'])
                 self.assertIn('严禁在 UART/DMA ISR 中直接调用', files['README_AXON.md'])
@@ -272,7 +275,7 @@ class SdkGeneratorTests(unittest.TestCase):
             )
             self.assertEqual(frtos_compile.returncode, 0, frtos_compile.stderr)
 
-            # Verify -DAXON_BUILD_STAMP override compiles cleanly
+            # Verify -DAXON_BUILD_STAMP and -DAXON_BUILD_STAMP_HEADER overrides compile cleanly
             stamp_compile = subprocess.run(
                 [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(sdk_dir),
                  '-DAXON_BUILD_STAMP="build-override-42"',
@@ -280,6 +283,22 @@ class SdkGeneratorTests(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(stamp_compile.returncode, 0, stamp_compile.stderr)
+
+            (root / 'axon_stamp.h').write_text('#define AXON_BUILD_STAMP "cmake-ninja-build-99"\n', encoding='utf-8')
+            header_stamp_compile = subprocess.run(
+                [gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-I', str(sdk_dir), '-I', str(root),
+                 '-DAXON_BUILD_STAMP_HEADER="axon_stamp.h"',
+                 '-c', str(sdk_dir / 'axon_build_stamp.c'), '-o', str(root / 'stamp_header.o')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(header_stamp_compile.returncode, 0, header_stamp_compile.stderr)
+
+            # Verify frontend debounce invalidates in-flight sdkSeq to prevent stale copy re-enable
+            app_js = Path('web/app.js').read_text(encoding='utf-8')
+            sched_idx = app_js.index('function scheduleSdkRefresh()')
+            sched_body = app_js[sched_idx:app_js.index('}', sched_idx) + 1]
+            self.assertIn('sdkSeq', sched_body)
+            self.assertIn('setSdkExportEnabled(false)', sched_body)
 
             (sdk_dir / 'test_map.h').write_text(
                 '#include <stdint.h>\n'
@@ -410,45 +429,68 @@ int main(int argc, char **argv) {
     assert(ctx.stats.frames_ok == 3U);
     assert(ctx.stats.active_channels == 1U);
 
-    /* 3c. Late poll even with non-timestamped axon_rx_push: complete frame in ring must still decode */
-    axon_rx_push(&ctx, valid1, 10U);
+    /* 3c. Timed-out split frame (601ms > 500ms) WITH poll between chunks must NOT be stitched */
+    axon_rx_push_at(&ctx, valid1, 10U, 3000U);
     assert(axon_poll(&ctx, 3000U) == 0U);
     assert(ctx.frame_len == 10U);
+    axon_rx_push_at(&ctx, valid1 + 10U, l_valid1 - 10U, 3601U);
+    assert(axon_poll(&ctx, 3601U) == 0U);
+    assert(ctx.frame_len == 0U);
+    assert(ctx.stats.frames_ok == 3U);
+
+    /* 3c2. Timed-out split frame (601ms > 500ms) WITHOUT poll between chunks must NOT be stitched */
+    axon_rx_push_at(&ctx, valid1, 10U, 3800U);
+    axon_rx_push_at(&ctx, valid1 + 10U, l_valid1 - 10U, 4401U);
+    assert(axon_poll(&ctx, 4401U) == 0U);
+    assert(ctx.frame_len == 0U);
+    assert(ctx.stats.frames_ok == 3U);
+
+    /* 3c3. Non-timestamped axon_rx_push with 601ms poll gap must NOT stitch stale prefix */
+    axon_rx_push(&ctx, valid1, 10U);
+    assert(axon_poll(&ctx, 4600U) == 0U);
     axon_rx_push(&ctx, valid1 + 10U, l_valid1 - 10U);
-    assert(axon_poll(&ctx, 3700U) == 1U);
-    assert(ctx.stats.frames_ok == 4U);
-    assert(ctx.stats.active_channels == 8U);
+    assert(axon_poll(&ctx, 5201U) == 0U);
+    assert(ctx.frame_len == 0U);
+    assert(ctx.stats.frames_ok == 3U);
+
+    /* 3c4. Unpolled ring gap rescues trailing valid short frame before gap AND decodes frame after gap */
+    axon_rx_push_at(&ctx, valid1, 15U, 5500U);
+    axon_rx_push_at(&ctx, short_frame, l_short, 5510U);
+    axon_rx_push_at(&ctx, short_frame, l_short, 6111U); /* 601ms after 5510ms */
+    assert(axon_poll(&ctx, 6111U) == 2U);
+    assert(ctx.frame_len == 0U);
+    assert(ctx.stats.frames_ok == 5U);
 
     /* 3d. Multi-chunk timely RX with delayed intermediate poll (axon_rx_push_at tracks RX time) */
-    axon_rx_push_at(&ctx, short_frame, 5U, 4000U);
-    assert(axon_poll(&ctx, 4000U) == 0U);
-    axon_rx_push_at(&ctx, short_frame + 5U, 5U, 4350U);
-    assert(axon_poll(&ctx, 4650U) == 0U); /* 4650 - 4000 > 500, but chunk 2 arrived at 4350 (gap 350ms, idle 300ms) */
+    axon_rx_push_at(&ctx, short_frame, 5U, 7000U);
+    assert(axon_poll(&ctx, 7000U) == 0U);
+    axon_rx_push_at(&ctx, short_frame + 5U, 5U, 7350U);
+    assert(axon_poll(&ctx, 7650U) == 0U); /* 7650 - 7000 > 500, but chunk 2 arrived at 7350 (gap 350ms, idle 300ms) */
     assert(ctx.frame_len == 10U);
-    axon_rx_push_at(&ctx, short_frame + 10U, l_short - 10U, 4750U);
-    assert(axon_poll(&ctx, 4760U) == 1U);
-    assert(ctx.stats.frames_ok == 5U);
+    axon_rx_push_at(&ctx, short_frame + 10U, l_short - 10U, 7750U);
+    assert(axon_poll(&ctx, 7760U) == 1U);
+    assert(ctx.stats.frames_ok == 6U);
     assert(ctx.stats.active_channels == 1U);
 
     /* 3e. Truncated long frame (N=8, expects 50B) + immediate complete short frame (N=1, 15B):
      * timeout must resync and decode the trailing complete short frame rather than wiping frame_buf. */
-    axon_rx_push_at(&ctx, valid1, 15U, 5000U);
-    axon_rx_push_at(&ctx, short_frame, l_short, 5010U);
-    assert(axon_poll(&ctx, 5020U) == 0U); /* waiting for 50B of truncated N=8 frame */
+    axon_rx_push_at(&ctx, valid1, 15U, 8000U);
+    axon_rx_push_at(&ctx, short_frame, l_short, 8010U);
+    assert(axon_poll(&ctx, 8020U) == 0U); /* waiting for 50B of truncated N=8 frame */
     assert(ctx.frame_len == (uint16_t)(15U + l_short));
-    assert(axon_poll(&ctx, 5600U) == 1U); /* timeout resync rescues trailing short_frame! */
+    assert(axon_poll(&ctx, 8600U) == 1U); /* timeout resync rescues trailing short_frame! */
     assert(ctx.frame_len == 0U);
-    assert(ctx.stats.frames_ok == 6U);
+    assert(ctx.stats.frames_ok == 7U);
     assert(ctx.stats.active_channels == 1U);
 
     /* 3f. Truncated long frame (8B with N=8) followed after timeout by complete short frame (15B) */
-    axon_rx_push_at(&ctx, valid1, 8U, 6000U);
-    assert(axon_poll(&ctx, 6000U) == 0U);
+    axon_rx_push_at(&ctx, valid1, 8U, 9000U);
+    assert(axon_poll(&ctx, 9000U) == 0U);
     assert(ctx.frame_len == 8U);
-    axon_rx_push_at(&ctx, short_frame, l_short, 6600U);
-    assert(axon_poll(&ctx, 6600U) == 1U);
+    axon_rx_push_at(&ctx, short_frame, l_short, 9600U);
+    assert(axon_poll(&ctx, 9600U) == 1U);
     assert(ctx.frame_len == 0U);
-    assert(ctx.stats.frames_ok == 7U);
+    assert(ctx.stats.frames_ok == 8U);
 
     /* 4. Cmd=0x00 reset */
     assert(axon_apply_frame(&ctx, reset_frame, l_reset) == AXON_ERR_NONE);
