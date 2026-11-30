@@ -2,11 +2,11 @@
 
 <p align="center"><img src="docs/axon-logo.png" alt="Axon logo" width="620"></p>
 
-**面向 ARM 固件的桌面遥测变量配置工具。** 读取 `.axf` / ELF 的 DWARF 调试信息，按符号路径收藏变量，编排通道并生成小端二进制切换帧。当前为 **V1.2**，应用窗口、可执行文件和工作区统一使用 **Axon** 名称。
+**面向 ARM 固件的桌面遥测变量配置工具。** 读取 `.axf` / ELF 的 DWARF 调试信息，按符号路径收藏变量，编排通道并生成小端二进制切换帧。当前为 **V1.3**，应用窗口、可执行文件和工作区统一使用 **Axon** 名称。
 
 Python + pyelftools + pywebview + pyserial 后端配合本地 HTML/CSS/JavaScript 仪表盘；无需前端构建、CDN 或数据库。V1 可生成、复制配置帧，并可通过本机串口或 TCP Client 发送；串口/TCP 下行原始字节可由本机 `127.0.0.1:9000` 代理转发给 VOFA+。UDP 转发尚未接入。
 
-## v1.2.0 新特性
+## v1.3.0 新特性
 
 - **嵌入式 C99 固件接入库生成器**：替代纯提示词接入，支持裸机（PRIMASK 零 CMSIS 依赖）、FreeRTOS（`taskENTER_CRITICAL`）与自定义 RTOS（独立 `axon_port_user.h` 重导出不覆盖），内置自主指定 RAM 白名单、流式超时分段重同步与私有协议库整帧直通入口 `axon_apply_frame()`，并附带「协议与易错点说明」页。
 - **TCP 掉电自动重连与 VOFA+ 代理保活**：TCP 上游启用系统 TCP keepalive（5s/1s/3 次）并在首次失败或断线后按 `1s -> 2s -> 4s -> 5s...` 后台自动重连；连接即启动并全程保留本机代理与 VOFA+ 客户端不断开，恢复后不自动重发配置帧，`.axf` 变更或解析失败时锁定发送直至重新解析确认。
