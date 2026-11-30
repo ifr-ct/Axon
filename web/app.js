@@ -133,7 +133,7 @@ function render() {
   $('#byte-count').textContent = state.frame ? ` / ${state.frame.size} BYTES` : '';
   renderPayload();
   const transport = state.transport && typeof state.transport === 'object' ? state.transport : null;
-  $('#send').disabled = !state.frame || !transport?.connected;
+  $('#send').disabled = !state.frame || !transport?.connected || !!state.loading || !!state.changed || !!state.stale_firmware;
   $('#send-label').textContent = transport?.kind === 'serial' ? '串口发送' : transport?.kind === 'tcp' ? 'TCP 发送' : '模拟发送';
   $('#transport-status').textContent = transport ? transport.status : 'Backend outdated · 请关闭旧窗口并重新运行 start.bat';
   renderConnections();
@@ -174,13 +174,14 @@ function renderConnections() {
   $('#serial-disconnect').disabled = !serialConnected;
 
   const tcpConnected = transport.kind === 'tcp' && transport.connected;
+  const tcpReconnecting = transport.kind === 'tcp' && !!transport.reconnecting;
   const tcpSelected = transport.kind === 'tcp';
-  const tcpLabel = tcpConnected ? 'TCP connected' : tcpSelected ? 'TCP disconnected' : 'TCP not selected';
+  const tcpLabel = tcpConnected ? 'TCP connected' : tcpReconnecting ? '正在重连' : tcpSelected ? 'TCP disconnected' : 'TCP not selected';
   $('#tcp-state').innerHTML = `<b class="status-dot ${tcpConnected ? '' : tcpSelected ? 'amber' : 'gray'}"></b>${esc(tcpLabel)}`;
   $('#tcp-error').textContent = tcpSelected ? transport.error || '' : '';
-  ['#tcp-host', '#tcp-port'].forEach((selector) => { $(selector).disabled = tcpConnected; });
-  $('#tcp-connect').disabled = tcpConnected;
-  $('#tcp-disconnect').disabled = !tcpConnected;
+  ['#tcp-host', '#tcp-port'].forEach((selector) => { $(selector).disabled = tcpConnected || tcpReconnecting; });
+  $('#tcp-connect').disabled = tcpConnected || tcpReconnecting;
+  $('#tcp-disconnect').disabled = !tcpConnected && !tcpReconnecting;
 
   const proxy = transport.proxy || {};
   const proxyRunning = !!proxy.running;
@@ -424,7 +425,14 @@ document.addEventListener('click', async (event) => {
 });
 $('#demo').onclick = () => api('demo');
 $('#empty-demo').onclick = () => api('demo');
-$('#load').onclick = () => api('load', {path:$('#firmware-path').value.trim().replace(/^"|"$/g, '')});
+$('#load').onclick = () => {
+  const path = $('#firmware-path').value.trim().replace(/^"|"$/g, '');
+  if (state?.changed && path && path === state.workspace?.firmware_path) {
+    openReparseDialog();
+    return;
+  }
+  api('load', {path});
+};
 $('#firmware-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#load').click(); });
 $('#browse').onclick = async () => {
   $('#firmware-path').blur();
@@ -474,9 +482,11 @@ $('#tcp-connect').onclick = async () => {
   const proxy = {host:$('#proxy-host').value.trim(), port:Number($('#proxy-port').value)};
   const result = await api('transport_connect', {kind:'tcp', config, proxy});
   if (!result) return;
-  const error = result.transport.error || result.transport.proxy?.error;
-  if (error) toast(error);
-  else if (result.transport.connected) toast(`TCP ${config.host}:${config.port} 已连接`);
+  const proxyError = result.transport.proxy?.error;
+  const error = result.transport.error || proxyError;
+  if (result.transport.connected) toast(proxyError ? `TCP 已连接，但本地代理失败：${proxyError}` : `TCP ${config.host}:${config.port} 已连接`);
+  else if (result.transport.reconnecting) toast(proxyError ? `正在重连 ${config.host}:${config.port}（本地代理失败：${proxyError}）` : `正在重连 ${config.host}:${config.port}，本地代理已启动`);
+  else if (error) toast(error);
 };
 $('#tcp-disconnect').onclick = async () => { const result = await api('transport_disconnect'); if (result) toast('TCP 与本地代理已断开'); };
 $('#proxy-start').onclick = async () => {

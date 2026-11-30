@@ -149,6 +149,7 @@ class ParserTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertTrue(bridge.changed)
                 self.assertIn('request_error', bridge.call('reload'))
+                self.assertIn('request_error', bridge.call('load', {'path': str(path)}))
                 self.assertNotIn('request_error', bridge.call('reload', {'confirmed': True}))
                 if bridge.future:
                     bridge.future.result(timeout=5)

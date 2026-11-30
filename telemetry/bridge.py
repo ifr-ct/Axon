@@ -57,6 +57,8 @@ class Bridge:
         self.save_generation = 0
         self.workspace_generation = 0
         self.changed = False
+        self.stale_firmware = False
+        self.loading_is_reload = False
         self.ignored_active = False
         self.ignored_stamp = None
         self.watch_interval = 1.0
@@ -168,16 +170,18 @@ class Bridge:
             self.manager.disconnect()
             self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def _start_parse(self, path):
+    def _start_parse(self, path, is_reload=False):
         try:
             stat = Path(path).stat()
         except OSError:
-            self.changed = False
-            self.ignored_active = bool(self.path and self.stamp)
-            self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
+            if is_reload:
+                self.changed = False
+                self.ignored_active = bool(self.path and self.stamp)
+                self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
             raise
         self.loading_path = str(Path(path).resolve())
         self.loading_stamp = (stat.st_mtime_ns, stat.st_size)
+        self.loading_is_reload = is_reload
         self.changed = False
         self.ignored_active = False
         self.ignored_stamp = None
@@ -254,6 +258,8 @@ class Bridge:
         self.loading_path = None
         self.firmware_revision += 1
         self.changed = False
+        self.stale_firmware = False
+        self.loading_is_reload = False
         self.ignored_active = False
         self.ignored_stamp = None
         self.error, self.save_error, self.dirty = '', '', False
@@ -358,17 +364,23 @@ class Bridge:
                 self.stamp = self.loading_stamp
                 self.path = self.loading_path
                 self.loading_path = None
+                self.loading_is_reload = False
                 self.changed = False
+                self.stale_firmware = False
                 self.ignored_active = False
                 self.ignored_stamp = None
                 self.error = ''
                 self.persist()
             except Exception as error:
+                was_reload = self.loading_is_reload
                 self.loading_path = None
+                self.loading_is_reload = False
                 self.error = str(error)
-                self.changed = False
-                self.ignored_active = bool(self.path and self.stamp)
-                self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
+                if was_reload:
+                    self.changed = False
+                    self.stale_firmware = bool(self.firmware)
+                    self.ignored_active = bool(self.path and self.stamp)
+                    self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
         changed = self.changed
         firmware = None
         if self.firmware:
@@ -395,7 +407,8 @@ class Bridge:
         transport['tcp'] = self.tcp_config.to_dict()
         transport['proxy'].update(self.proxy_config.to_dict())
         return dict(firmware=firmware, slots=self.slots, favorites=self.saved['favorites'], presets=self.saved['presets'],
-                    settings=self.settings, loading=bool(self.future), changed=changed, error=self.error,
+                    settings=self.settings, loading=bool(self.future), changed=changed,
+                    stale_firmware=self.stale_firmware, error=self.error,
                     frame=frame, frame_error=frame_error, transport=transport, logs=list(self.manager.log),
                     workspace=dict(name=self.workspace_name, path=str(self.workspace_path) if self.workspace_path else None,
                                    generation=self.workspace_generation, firmware_path=self.path,
@@ -479,6 +492,7 @@ class Bridge:
             self.firmware, self.path, self.stamp = demo(), None, None
             self.firmware_revision += 1
             self.changed = False
+            self.stale_firmware = False
             self.ignored_active = False
             self.ignored_stamp = None
             self.slots = ['g_imu.pitch_rad', 'g_imu.roll_rad', 'g_motor.target_rpm', 'g_system.state']
@@ -487,11 +501,6 @@ class Bridge:
         elif action in ('load', 'reload', 'browse'):
             if self.future:
                 raise ValueError('A firmware file is already loading.')
-            if action == 'reload':
-                if not self.changed and self.path and self.stamp:
-                    self.changed = self._current_change()
-                if self.changed and not data.get('confirmed'):
-                    raise ValueError('Confirm that the current .axf has been flashed before re-parsing.')
             path = self.path if action == 'reload' else data.get('path')
             if action == 'browse':
                 if not self.window:
@@ -504,9 +513,22 @@ class Bridge:
             if not path or Path(path).suffix.lower() not in ('.axf', '.elf'):
                 raise ValueError('Choose a local .axf or .elf file.')
             try:
-                self._start_parse(path)
+                resolved_target = str(Path(path).resolve())
+            except OSError:
+                resolved_target = str(path)
+            is_same_path = bool(self.path and resolved_target == str(Path(self.path).resolve()))
+            is_reload = action == 'reload' or is_same_path
+            if is_reload:
+                if not self.changed and self.path and self.stamp:
+                    self.changed = self._current_change()
+                if self.changed and not data.get('confirmed'):
+                    raise ValueError('Confirm that the current .axf has been flashed before re-parsing.')
+            try:
+                self._start_parse(path, is_reload=is_reload)
                 self.error = ''
             except OSError as error:
+                if is_reload:
+                    self.stale_firmware = bool(self.firmware)
                 self.error = ('Firmware file is not available yet; wait for the build to finish. '
                               f'固件暂不可用，已继续监听下次变化。{error}')
         elif action == 'favorite':
@@ -588,6 +610,14 @@ class Bridge:
         elif action in ('generate', 'send'):
             slots, fingerprint, options = self._frame()
             if action == 'send':
+                if self.future:
+                    raise ValueError('Wait for the current firmware parse to finish.')
+                if self.stale_firmware:
+                    raise ValueError('Last firmware parse failed; re-parse a valid .axf before sending.')
+                if not self.changed and self.path and self.stamp:
+                    self.changed = self._current_change()
+                if self.changed:
+                    raise ValueError('Firmware file changed; confirm or ignore the update before sending.')
                 if not self.manager.send(slots, fingerprint, **options):
                     raise ValueError(self.manager.error or 'Transport is disconnected.')
             else:
