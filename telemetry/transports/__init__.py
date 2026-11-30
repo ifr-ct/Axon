@@ -49,11 +49,11 @@ class TransportManager:
             transport = TCPClientTransport()
             transport.on_receive(self._on_receive)
             connected = transport.connect(tcp_config)
-            if connected:
+            if connected or transport.reconnecting:
                 self.start_proxy(proxy_config)
         self.kind = kind
         self.transport = transport
-        self.error = '' if connected else transport.error
+        self.error = ''
         return connected
 
     def disconnect(self):
@@ -101,8 +101,13 @@ class TransportManager:
     def state(self):
         proxy = self.proxy.state() if self.proxy else dict(running=False, host=self.proxy_config.host,
                                                           port=self.proxy_config.port, clients=0, error='')
-        state = dict(kind=self.kind, status=self.transport.get_status(), connected=bool(self.transport.connected),
-                     error=self.error or self.transport.error, proxy=proxy)
+        connected = bool(self.transport.connected)
+        reconnecting = bool(getattr(self.transport, 'reconnecting', False))
+        if connected:
+            self.error = ''
+        state = dict(kind=self.kind, status=self.transport.get_status(), connected=connected,
+                     reconnecting=reconnecting, error='' if connected else (self.transport.error or self.error),
+                     proxy=proxy)
         if self.kind == 'tcp':
             state['tcp'] = self.tcp_config.to_dict()
         return state

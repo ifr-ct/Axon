@@ -34,50 +34,148 @@ class TCPClientConfig:
         return dict(host=self.host, port=self.port)
 
 
+def _configure_socket(sock: socket.socket):
+    sock.settimeout(0.5)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except (AttributeError, OSError):
+        return
+    keepalive_ok = True
+    for opt_name, value in (('TCP_KEEPIDLE', 5), ('TCP_KEEPINTVL', 1), ('TCP_KEEPCNT', 3)):
+        opt = getattr(socket, opt_name, None)
+        if opt is None:
+            keepalive_ok = False
+            continue
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+        except OSError:
+            keepalive_ok = False
+    if not keepalive_ok and hasattr(socket, 'SIO_KEEPALIVE_VALS'):
+        try:
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 5000, 1000))
+        except OSError:
+            pass
+
+
 class TCPClientTransport(BaseTransport):
-    def __init__(self):
+    def __init__(self, connect_timeout=3.0, backoff_delays=(1.0, 2.0, 4.0), max_backoff=5.0):
         super().__init__()
         self.lock = threading.RLock()
         self.sock = None
         self.config = None
         self.thread = None
         self.stop_event = threading.Event()
+        self._generation = 0
+        self.connect_timeout = connect_timeout
+        self.backoff_delays = tuple(backoff_delays)
+        self.max_backoff = max_backoff
 
     def connect(self, config):
         try:
             config = TCPClientConfig.from_dict(config).validated()
         except ValueError as error:
             self.error = str(error)
+            self.reconnecting = False
             return False
         self.disconnect()
         with self.lock:
+            self._generation += 1
+            generation = self._generation
             self.config = config
             self.error = ''
+            self.stop_event.clear()
+            sock = None
             try:
-                sock = socket.create_connection((config.host, config.port), timeout=3)
+                sock = socket.create_connection((config.host, config.port), timeout=self.connect_timeout)
+                _configure_socket(sock)
             except OSError as error:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                self.sock = None
                 self.connected = False
+                self.reconnecting = True
                 self.error = f'Cannot connect to {config.host}:{config.port}: {error}'
+                self.thread = threading.Thread(
+                    target=self._run_loop, args=(generation, config, None), daemon=True
+                )
+                self.thread.start()
                 return False
-            sock.settimeout(0.5)
             self.sock = sock
             self.connected = True
-            self.stop_event.clear()
-            self.thread = threading.Thread(target=self._read_loop, args=(sock,), daemon=True)
+            self.reconnecting = False
+            self.thread = threading.Thread(
+                target=self._run_loop, args=(generation, config, sock), daemon=True
+            )
             self.thread.start()
         return True
 
-    def _read_loop(self, sock):
+    def _run_loop(self, generation, config, initial_sock):
+        sock = initial_sock
+        backoff_idx = 0
+        while not self.stop_event.is_set():
+            with self.lock:
+                if self._generation != generation or self.stop_event.is_set():
+                    break
+            if sock is not None:
+                self._read_until_disconnect(sock, generation)
+                sock = None
+                backoff_idx = 0
+                if self.stop_event.is_set():
+                    break
+                with self.lock:
+                    if self._generation != generation:
+                        break
+            delay = self.backoff_delays[backoff_idx] if backoff_idx < len(self.backoff_delays) else self.max_backoff
+            backoff_idx += 1
+            if self.stop_event.wait(delay):
+                break
+            with self.lock:
+                if self.stop_event.is_set() or self._generation != generation:
+                    break
+            new_sock = None
+            try:
+                new_sock = socket.create_connection((config.host, config.port), timeout=self.connect_timeout)
+                _configure_socket(new_sock)
+            except OSError as error:
+                if new_sock is not None:
+                    try:
+                        new_sock.close()
+                    except OSError:
+                        pass
+                with self.lock:
+                    if not self.stop_event.is_set() and self._generation == generation:
+                        self.connected = False
+                        self.reconnecting = True
+                        self.error = f'Cannot connect to {config.host}:{config.port}: {error}'
+                continue
+            with self.lock:
+                if self.stop_event.is_set() or self._generation != generation:
+                    try:
+                        new_sock.close()
+                    except OSError:
+                        pass
+                    break
+                self.sock = new_sock
+                self.connected = True
+                self.reconnecting = False
+                self.error = ''
+            sock = new_sock
+            backoff_idx = 0
+
+    def _read_until_disconnect(self, sock, generation):
         while not self.stop_event.is_set():
             try:
                 data = sock.recv(4096)
             except socket.timeout:
                 continue
             except OSError as error:
-                self._fail(f'TCP receive failed: {error}', sock)
+                self._fail(f'TCP receive failed: {error}', sock, generation)
                 break
             if not data:
-                self._fail('TCP connection closed by remote.', sock)
+                self._fail('TCP connection closed by remote.', sock, generation)
                 break
             callback = self.callback
             if callback:
@@ -86,12 +184,13 @@ class TCPClientTransport(BaseTransport):
                 except Exception:
                     pass
 
-    def _fail(self, message, sock):
+    def _fail(self, message, sock, generation):
         with self.lock:
-            if self.stop_event.is_set() or sock is not self.sock:
+            if self.stop_event.is_set() or self._generation != generation or sock is not self.sock:
                 return
             self.sock = None
             self.connected = False
+            self.reconnecting = True
             self.error = message
         if sock:
             try:
@@ -102,8 +201,10 @@ class TCPClientTransport(BaseTransport):
     def disconnect(self):
         self.stop_event.set()
         with self.lock:
+            self._generation += 1
             sock, self.sock = self.sock, None
             self.connected = False
+            self.reconnecting = False
             self.error = ''
             thread = self.thread
             self.thread = None
@@ -123,9 +224,9 @@ class TCPClientTransport(BaseTransport):
             try:
                 self.sock.sendall(payload)
             except OSError as error:
-                self.stop_event.set()
                 sock, self.sock = self.sock, None
                 self.connected = False
+                self.reconnecting = True
                 self.error = f'TCP send failed: {error}'
                 try:
                     sock.close()
@@ -138,6 +239,8 @@ class TCPClientTransport(BaseTransport):
     def get_status(self):
         if self.connected and self.config:
             return f'TCP {self.config.host}:{self.config.port} · Connected'
+        if self.reconnecting and self.config:
+            return f'TCP {self.config.host}:{self.config.port} · 正在重连'
         if self.config:
             return f'TCP {self.config.host}:{self.config.port} · {"Error" if self.error else "Disconnected"}'
         return 'TCP disconnected'

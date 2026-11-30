@@ -2,9 +2,16 @@
 
 <p align="center"><img src="docs/axon-logo.png" alt="Axon logo" width="620"></p>
 
-**面向 ARM 固件的桌面遥测变量配置工具。** 读取 `.axf` / ELF 的 DWARF 调试信息，按符号路径收藏变量，编排通道并生成小端二进制切换帧。当前为 **V1.1**，应用窗口、可执行文件和工作区统一使用 **Axon** 名称。
+**面向 ARM 固件的桌面遥测变量配置工具。** 读取 `.axf` / ELF 的 DWARF 调试信息，按符号路径收藏变量，编排通道并生成小端二进制切换帧。当前为 **V1.2**，应用窗口、可执行文件和工作区统一使用 **Axon** 名称。
 
 Python + pyelftools + pywebview + pyserial 后端配合本地 HTML/CSS/JavaScript 仪表盘；无需前端构建、CDN 或数据库。V1 可生成、复制配置帧，并可通过本机串口或 TCP Client 发送；串口/TCP 下行原始字节可由本机 `127.0.0.1:9000` 代理转发给 VOFA+。UDP 转发尚未接入。
+
+## v1.2.0 新特性
+
+- **嵌入式 C99 固件接入库生成器**：替代纯提示词接入，支持裸机（PRIMASK 零 CMSIS 依赖）、FreeRTOS（`taskENTER_CRITICAL`）与自定义 RTOS（独立 `axon_port_user.h` 重导出不覆盖），内置自主指定 RAM 白名单、流式超时分段重同步与私有协议库整帧直通入口 `axon_apply_frame()`，并附带「协议与易错点说明」页。
+- **TCP 掉电自动重连与 VOFA+ 代理保活**：TCP 上游启用系统 TCP keepalive（5s/1s/3 次）并在首次失败或断线后按 `1s -> 2s -> 4s -> 5s...` 后台自动重连；连接即启动并全程保留本机代理与 VOFA+ 客户端不断开，恢复后不自动重发配置帧，`.axf` 变更或解析失败时锁定发送直至重新解析确认。
+- **DWARF 解析 SHA-256 磁盘缓存**：按固件哈希缓存解析结果（保留最近 16 份），未改动的 `.axf` 启动与切换工作区实现毫秒级加载；修复同工作区切换 `.axf` 路径同步。
+- **全套深浅双主题与品牌图标统一**：基于 Axon 蓝紫脉冲 Logo 重构深浅双主题界面与多尺寸 Windows 图标。
 
 ## v1.1.0 新特性
 
@@ -30,7 +37,7 @@ Python + pyelftools + pywebview + pyserial 后端配合本地 HTML/CSS/JavaScrip
 | 多项目 | `.axon` 工作区（兼容读取旧 `.tmws`）、500ms 自动保存、启动恢复及最近 5 个工作区 |
 | 桌面分发 | Windows x64 单文件 `Axon.exe`，无控制台，无需预装 Python |
 | 示例模式 | 无固件文件即可体验 16 个示例符号与模拟发送日志 |
-| 项目接入助手 | 离线生成固件接入、符号/指纹准备和联调验收提示词，一键复制给客户的 AI 编程助手 |
+| 固件接入库 | 直接生成裸机 / FreeRTOS / 自定义 RTOS 的 C99 源码库（含用户指定 RAM 白名单与协议易错点说明） |
 
 ## 获取源码
 
@@ -47,8 +54,9 @@ cd Axon
 main.py                       pywebview 窗口 / 回环 HTTP 服务
 start.bat                     Windows 一键安装依赖并启动
 telemetry/
-  parser.py                   后台 ELF/DWARF 解析 + 示例数据
+  parser.py                   后台 ELF/DWARF 解析（含 SHA-256 磁盘缓存）+ 示例数据
   onboarding.py               项目接入提示词模板与当前协议快照
+  sdk_generator.py            嵌入式 C99 固件接入库生成器（裸机 / FreeRTOS / ZIP & 目录导出）
   protocol.py                 ChannelSlot、CRC16、纯函数编解码
   bridge.py                   UI 动作、后台任务、刷新提示与路径重绑定
   storage.py                  app_state.json / .axon 校验与原子替换写入
@@ -132,9 +140,11 @@ python -m venv .venv
 
 ### 串口/TCP 上游与本机代理
 
-串口或 TCP Client 连接车上模块，只建立一条上游连接。连接成功后 Local proxy 默认监听 `127.0.0.1:9000`，VOFA+ 连接该地址即可查看波形；也可在代理卡片中单独启动、停止或修改监听端口。代理只把上游收到的原始下行字节广播给本机 VOFA+ 客户端，不解析、不回传、不缓存。
+串口或 TCP Client 连接车上模块，只建立一条上游连接。点击「连接 TCP」时即启动 Local proxy（默认监听 `127.0.0.1:9000`），即使模块仍在启动；VOFA+ 连接该地址即可查看波形，也可在代理卡片中单独启动、停止或修改监听端口。代理只把上游收到的原始下行字节广播给本机 VOFA+ 客户端，不解析、不回传、不缓存。
 
-串口配置保存在 `.axon` 的 `transport.serial`，TCP 配置保存在 `transport.tcp`，代理配置保存在 `transport.proxy`；启动或切换工作区不会自动连接、监听。当前没有自动重连、心跳、TLS 或 UDP 转发；串口/TCP 连接失败或代理端口被占用会在连接页显示错误。
+TCP 上游启用系统 TCP keepalive（优先 5 秒空闲后每秒探测、最多 3 次；不可用参数沿用系统值），不向模块发送应用层心跳。模块因刷机断电、首次未就绪或远端断开后，Axon 保持本地代理与已有 VOFA+ 客户端不断开，并按 `1s -> 2s -> 4s -> 5s...` 间隔（单次连接超时 3 秒）后台自动重连；恢复后继续转发实时数据且**不会自动重发配置帧**（需确认固件更新并重新解析后手动发送）。主动断开 TCP、切换工作区/传输方式或关闭 Axon 时取消重连并停止代理。
+
+串口配置保存在 `.axon` 的 `transport.serial`，TCP 配置保存在 `transport.tcp`，代理配置保存在 `transport.proxy`；启动或切换工作区不会自动连接、监听。当前没有串口自动重连、应用层心跳、TLS 或 UDP 转发；串口连接失败、TCP 重连状态或代理端口被占用会在连接页显示。
 
 ## 多项目工作区与启动记忆
 
@@ -166,15 +176,17 @@ python -m venv .venv
 
 `writable_ram_ranges` 是为 V2 受控在线写入预留的可选字段，默认空；它与只读 `mcu_ram_ranges` 物理分离，当前不参与帧生成或发送。
 
-## AI 项目接入助手
+## 固件接入库与协议说明
 
-点击顶部“项目接入助手”，选择 **固件接入 / 符号与指纹 / 联调验收**，可补充项目背景、MCU/工具链和计划链路，点击“生成 / 刷新提示词”后预览、一键复制。将提示词粘贴到已打开客户嵌入式工程的 AI 编程助手，指导其依据工程事实完成接入并给出构建和验证步骤。
+点击顶部“固件接入库”打开两页式集成工作台：
 
-提示词从当前工作区读取帧头、最大通道数和 RAM 候选区间，并内置固定的协议字段顺序、Cmd/CRC/Type 约束、build stamp 指纹规则、项目勘察表和链接脚本推导 RAM 白名单的要求。提示词明确要求先输出 MCU/RTOS/链路/RAM 事实表并等待确认，未确认前不得实施地址直读；无法确认 RAM 时转入固定通道表等安全回退。
-
-勾选“附带工作区名称、固件标识、RAM 候选区间与通道样例”时会附带符号路径、RAM 候选区间及有效帧中的 RAM 地址；取消勾选可去除这些项目快照，当前协议设置仍保留。RAM 候选区间只用于对照，提示词仍要求从实际链接脚本和 `.map` 重新推导。
-
-该功能完全在本地生成文本，无需 API Key，不自动调用 AI 或上传工程，也不直接修改客户工程。Demo 不提供硬件帧样例，固件解析中或文件已更新时不附带旧帧。预览固定于生成时的快照，协议或固件变化后需要重新生成。V1 已支持本机串口、TCP Client 发送以及 `127.0.0.1:9000` 本机代理；UDP 转发和遥测上行格式仍需独立实现或确认，模板会明确这些边界。
+1. **01 / 固件接入库生成器**：
+   - **运行环境适配**：选择 **裸机（PRIMASK 保存/恢复，零 CMSIS 依赖）**、**FreeRTOS（`taskENTER_CRITICAL`）** 或 **自定义临界区宏**，零动态分配（无 `malloc`）、零外设/HAL 依赖，兼容 Keil AC5/AC6、ARM-GCC、IAR 及 C++。自定义模式生成独立 `axon_port_user.h`（未填锁宏时编译期 `#error` 阻断；重导出到同一目录时自动保留不覆盖）。
+   - **自主指定 MCU RAM 白名单**：默认载入当前工作区区间，支持自由增删与备注名称；需对照芯片参考手册和实际链接脚本（`.sct` / `.ld` / `.map`）核对起止地址，勾选后可同步回写工作区白名单。
+   - **导出接入文件**：`axon_config.h`、`axon_telemetry.h`、`axon_telemetry.c`、`axon_build_stamp.c`（支持 `-DAXON_BUILD_STAMP` / `-DAXON_BUILD_STAMP_HEADER` 覆写；Keil 勾选 *Always Build*，CMake 用 sentinel `OUTPUT` 生成 `axon_build_stamp_gen.c` 加入 `target_sources()`，兼容 Ninja/Make/VS，切勿使用 `PRE_BUILD` 或 `OBJECT_DEPENDS`）、`README_AXON.md`（自定义模式另含 `axon_port_user.h`），支持单文件复制、直接导出到工程目录或下载 ZIP。
+   - **私有串口协议库适配**：除 `axon_rx_push_at` / `axon_rx_push` + `axon_poll` 流式接收（按接收时间判断超时并滑动重同步）外，库内提供整帧直通入口 `axon_apply_frame()`（复用工程自有拆包器，**必须在任务/主循环上下文调用，严禁在 ISR 中调用**）与 `axon_sample_floats()` / `axon_snapshot_slots()`（独立浮点数组输出，可直接传入私有发送库并规避 Plotter 指针去重）。
+2. **02 / 协议与易错点说明**：
+   - 实时汇总当前工作区的帧头/通道上限、CRC16 测试向量、RAM 半开区间与溢出保护、增量构建指纹刷新（Keil/CMake/Make/IAR）、ISR/任务上下文边界及私有协议库集成示例。
 
 ## 线协议
 

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import base64
 from pathlib import Path
 import os
 import subprocess
@@ -8,6 +9,13 @@ import threading
 from .parser import demo, parse_firmware
 from .onboarding import generate_prompt
 from .protocol import ChannelSlot, RAM_RANGES, in_ram
+from .sdk_generator import (
+    PRESERVE_EXISTING_FILES,
+    build_sdk_zip,
+    export_sdk_directory,
+    generate_sdk_files,
+    validate_sdk_options,
+)
 from .storage import (LEGACY_WORKSPACE_SUFFIX, WORKSPACE_SUFFIX, Storage, default_workspace,
                       relative_firmware_path)
 from .transports import ProxyConfig, SerialConfig, TCPClientConfig, TransportManager, list_serial_ports
@@ -49,6 +57,8 @@ class Bridge:
         self.save_generation = 0
         self.workspace_generation = 0
         self.changed = False
+        self.stale_firmware = False
+        self.loading_is_reload = False
         self.ignored_active = False
         self.ignored_stamp = None
         self.watch_interval = 1.0
@@ -160,16 +170,18 @@ class Bridge:
             self.manager.disconnect()
             self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def _start_parse(self, path):
+    def _start_parse(self, path, is_reload=False):
         try:
             stat = Path(path).stat()
         except OSError:
-            self.changed = False
-            self.ignored_active = bool(self.path and self.stamp)
-            self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
+            if is_reload:
+                self.changed = False
+                self.ignored_active = bool(self.path and self.stamp)
+                self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
             raise
         self.loading_path = str(Path(path).resolve())
         self.loading_stamp = (stat.st_mtime_ns, stat.st_size)
+        self.loading_is_reload = is_reload
         self.changed = False
         self.ignored_active = False
         self.ignored_stamp = None
@@ -246,6 +258,8 @@ class Bridge:
         self.loading_path = None
         self.firmware_revision += 1
         self.changed = False
+        self.stale_firmware = False
+        self.loading_is_reload = False
         self.ignored_active = False
         self.ignored_stamp = None
         self.error, self.save_error, self.dirty = '', '', False
@@ -350,17 +364,23 @@ class Bridge:
                 self.stamp = self.loading_stamp
                 self.path = self.loading_path
                 self.loading_path = None
+                self.loading_is_reload = False
                 self.changed = False
+                self.stale_firmware = False
                 self.ignored_active = False
                 self.ignored_stamp = None
                 self.error = ''
                 self.persist()
             except Exception as error:
+                was_reload = self.loading_is_reload
                 self.loading_path = None
+                self.loading_is_reload = False
                 self.error = str(error)
-                self.changed = False
-                self.ignored_active = bool(self.path and self.stamp)
-                self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
+                if was_reload:
+                    self.changed = False
+                    self.stale_firmware = bool(self.firmware)
+                    self.ignored_active = bool(self.path and self.stamp)
+                    self.ignored_stamp = self._file_stamp(self.path) if self.ignored_active else None
         changed = self.changed
         firmware = None
         if self.firmware:
@@ -387,7 +407,8 @@ class Bridge:
         transport['tcp'] = self.tcp_config.to_dict()
         transport['proxy'].update(self.proxy_config.to_dict())
         return dict(firmware=firmware, slots=self.slots, favorites=self.saved['favorites'], presets=self.saved['presets'],
-                    settings=self.settings, loading=bool(self.future), changed=changed, error=self.error,
+                    settings=self.settings, loading=bool(self.future), changed=changed,
+                    stale_firmware=self.stale_firmware, error=self.error,
                     frame=frame, frame_error=frame_error, transport=transport, logs=list(self.manager.log),
                     workspace=dict(name=self.workspace_name, path=str(self.workspace_path) if self.workspace_path else None,
                                    generation=self.workspace_generation, firmware_path=self.path,
@@ -395,6 +416,50 @@ class Bridge:
                                    status='error' if self.save_error else 'pending' if self.dirty else 'saved',
                                    save_error=self.save_error, recent=self.app_state['recent_workspaces'],
                                    native_dialog=bool(self.window)))
+
+    def _sdk_sync_ram(self, normalized_options, data):
+        if data.get('sync_workspace_ram'):
+            ranges = [[r['start'], r['end']] for r in normalized_options['ram_regions']]
+            self.settings = self.validate_settings({
+                'header': self.settings['header'],
+                'max_channels': self.settings['max_channels'],
+                'ranges': ranges,
+            })
+            self.firmware_revision += 1
+            self.persist()
+
+    def _sdk_action(self, action, data):
+        normalized = validate_sdk_options(data, self.settings)
+        files = generate_sdk_files(normalized, self.settings)
+        if action == 'sdk_generate':
+            self._sdk_sync_ram(normalized, data)
+            return {'files': files, 'options': normalized}
+        if action == 'sdk_export_zip':
+            self._sdk_sync_ram(normalized, data)
+            return {'filename': 'axon_firmware_sdk.zip',
+                    'data_base64': base64.b64encode(build_sdk_zip(files)).decode('ascii')}
+        if action == 'sdk_export_dir':
+            directory = str(data.get('directory', '')).strip()
+            if not directory:
+                if not self.window:
+                    raise ValueError('浏览器模式下请输入本地导出目录路径，或改用“下载 ZIP”。')
+                import webview
+                result = self.window.create_file_dialog(webview.FileDialog.FOLDER)
+                directory = result[0] if isinstance(result, (tuple, list)) and result else (result or '')
+                if not directory:
+                    return {'cancelled': True}
+            base = Path(directory).expanduser().resolve()
+            out_preview = base if base.name.lower() == 'axon' else (base / 'axon')
+            preserved = sorted(name for name in files if name in PRESERVE_EXISTING_FILES and (out_preview / name).exists())
+            out_dir = export_sdk_directory(files, directory)
+            self._sdk_sync_ram(normalized, data)
+            return {
+                'exported_dir': str(out_dir),
+                'file_count': len(files),
+                'files': sorted(files.keys()),
+                'preserved': preserved,
+            }
+        raise ValueError('Unknown action.')
 
     def call(self, action, data=None):
         with self.lock:
@@ -407,7 +472,9 @@ class Bridge:
                 if action == 'serial_ports':
                     return {'ports': list_serial_ports()}
                 payload_data = data or {}
-                self._action(action, payload_data)
+                custom_response = self._action(action, payload_data)
+                if custom_response is not None:
+                    return custom_response
                 return self.snapshot(known_firmware_revision=payload_data.get('firmware_revision') if action == 'state' else None)
             except Exception as error:
                 return {'request_error': str(error)}
@@ -415,6 +482,8 @@ class Bridge:
     def _action(self, action, data):
         if action.startswith('workspace_'):
             return self._workspace_action(action, data)
+        if action.startswith('sdk_'):
+            return self._sdk_action(action, data)
         if action == 'state':
             return
         if action == 'demo':
@@ -423,6 +492,7 @@ class Bridge:
             self.firmware, self.path, self.stamp = demo(), None, None
             self.firmware_revision += 1
             self.changed = False
+            self.stale_firmware = False
             self.ignored_active = False
             self.ignored_stamp = None
             self.slots = ['g_imu.pitch_rad', 'g_imu.roll_rad', 'g_motor.target_rpm', 'g_system.state']
@@ -431,11 +501,6 @@ class Bridge:
         elif action in ('load', 'reload', 'browse'):
             if self.future:
                 raise ValueError('A firmware file is already loading.')
-            if action == 'reload':
-                if not self.changed and self.path and self.stamp:
-                    self.changed = self._current_change()
-                if self.changed and not data.get('confirmed'):
-                    raise ValueError('Confirm that the current .axf has been flashed before re-parsing.')
             path = self.path if action == 'reload' else data.get('path')
             if action == 'browse':
                 if not self.window:
@@ -448,9 +513,22 @@ class Bridge:
             if not path or Path(path).suffix.lower() not in ('.axf', '.elf'):
                 raise ValueError('Choose a local .axf or .elf file.')
             try:
-                self._start_parse(path)
+                resolved_target = str(Path(path).resolve())
+            except OSError:
+                resolved_target = str(path)
+            is_same_path = bool(self.path and resolved_target == str(Path(self.path).resolve()))
+            is_reload = action == 'reload' or is_same_path
+            if is_reload:
+                if not self.changed and self.path and self.stamp:
+                    self.changed = self._current_change()
+                if self.changed and not data.get('confirmed'):
+                    raise ValueError('Confirm that the current .axf has been flashed before re-parsing.')
+            try:
+                self._start_parse(path, is_reload=is_reload)
                 self.error = ''
             except OSError as error:
+                if is_reload:
+                    self.stale_firmware = bool(self.firmware)
                 self.error = ('Firmware file is not available yet; wait for the build to finish. '
                               f'固件暂不可用，已继续监听下次变化。{error}')
         elif action == 'favorite':
@@ -532,6 +610,14 @@ class Bridge:
         elif action in ('generate', 'send'):
             slots, fingerprint, options = self._frame()
             if action == 'send':
+                if self.future:
+                    raise ValueError('Wait for the current firmware parse to finish.')
+                if self.stale_firmware:
+                    raise ValueError('Last firmware parse failed; re-parse a valid .axf before sending.')
+                if not self.changed and self.path and self.stamp:
+                    self.changed = self._current_change()
+                if self.changed:
+                    raise ValueError('Firmware file changed; confirm or ignore the update before sending.')
                 if not self.manager.send(slots, fingerprint, **options):
                     raise ValueError(self.manager.error or 'Transport is disconnected.')
             else:

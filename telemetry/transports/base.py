@@ -5,6 +5,7 @@ class BaseTransport(ABC):
     def __init__(self):
         self.callback = None
         self.connected = False
+        self.reconnecting = False
         self.error = ''
 
     @abstractmethod
