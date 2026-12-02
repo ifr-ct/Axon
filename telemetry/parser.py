@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import zlib
 
-PARSER_CACHE_VERSION = 1
+PARSER_CACHE_VERSION = 2
 MAX_CACHE_ENTRIES = 16
 
 TYPE_MAP = {(2, 1): (6, 'bool'), (4, 4): (0, 'float'), (5, 4): (1, 'int32'), (7, 4): (2, 'uint32'),
@@ -104,8 +104,20 @@ def parse_firmware(path, cache_dir=None):
     expressions = DWARFExprParser(dwarf.structs)
     warnings, rows, candidates = [], [], []
     skipped_locations = 0
-    allocated = tuple((s['sh_addr'], s['sh_addr'] + s['sh_size'])
-                      for s in elf.iter_sections() if (s['sh_flags'] & 3) == 3)
+    sections = list(elf.iter_sections())
+    writable_ranges = {idx: [sec['sh_addr'], sec['sh_addr'] + sec['sh_size']]
+                       for idx, sec in enumerate(sections) if (sec['sh_flags'] & 3) == 3}
+    symtab = elf.get_section_by_name('.symtab')
+    if symtab:
+        # Keil armlink may set sh_size of compressed RW SHT_PROGBITS sections smaller than runtime RAM span.
+        for symbol in symtab.iter_symbols():
+            idx = symbol['st_shndx']
+            sym_size = symbol['st_size']
+            if idx in writable_ranges and symbol['st_info']['type'] == 'STT_OBJECT' and sym_size > 0:
+                val = symbol['st_value']
+                if val >= writable_ranges[idx][0] and val + sym_size > writable_ranges[idx][1]:
+                    writable_ranges[idx][1] = val + sym_size
+    allocated = tuple((start, end) for start, end in writable_ranges.values())
 
     unwrap_cache = {}
     size_cache = {}
@@ -303,7 +315,6 @@ def parse_firmware(path, cache_dir=None):
             warnings.append(f'{label}: {error}')
 
     fingerprint, source = 0, 'Missing g_telemetry_build_stamp'
-    symtab = elf.get_section_by_name('.symtab')
     if symtab:
         for symbol in symtab.get_symbol_by_name('g_telemetry_build_stamp') or []:
             index = symbol['st_shndx']

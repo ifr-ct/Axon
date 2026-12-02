@@ -275,6 +275,44 @@ class ParserTests(unittest.TestCase):
             finally:
                 bridge.close()
 
+    def test_keil_compressed_writable_section_expands_from_symtab(self):
+        import struct
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'compressed.axf'
+            build_elf(path)
+            raw = bytearray(path.read_bytes())
+            shoff = struct.unpack_from('<I', raw, 32)[0]
+            # Truncate .data (section 4) sh_size to 16 bytes, leaving g_counter (0x20000030) and g_armed (0x20000034)
+            # outside sh_addr + sh_size, while adding STT_OBJECT entries in .symtab (section 7) for section 4.
+            data_sh_off = shoff + 4 * 40
+            struct.pack_into('<I', raw, data_sh_off + 20, 16)
+
+            strtab_sh_off = shoff + 6 * 40
+            symtab_sh_off = shoff + 7 * 40
+            str_off, str_sz = struct.unpack_from('<II', raw, strtab_sh_off + 16)
+            sym_off, sym_sz = struct.unpack_from('<II', raw, symtab_sh_off + 16)
+
+            extra_str = b'g_counter\0g_armed\0'
+            new_str_off = len(raw)
+            raw.extend(raw[str_off:str_off + str_sz] + extra_str)
+            struct.pack_into('<II', raw, strtab_sh_off + 16, new_str_off, str_sz + len(extra_str))
+
+            new_sym_off = len(raw)
+            extra_syms = (
+                struct.pack('<IIIBBH', str_sz, 0x20000030, 4, 0x11, 0, 4)
+                + struct.pack('<IIIBBH', str_sz + len(b'g_counter\0'), 0x20000034, 1, 0x11, 0, 4)
+            )
+            raw.extend(raw[sym_off:sym_off + sym_sz] + extra_syms)
+            struct.pack_into('<II', raw, symtab_sh_off + 16, new_sym_off, sym_sz + len(extra_syms))
+            path.write_bytes(raw)
+
+            result = parse_firmware(path)
+            symbols = {s['path']: s for s in result['symbols']}
+            self.assertIn('g_counter', symbols)
+            self.assertIn('g_armed', symbols)
+            self.assertEqual(symbols['g_counter']['address'], 0x20000030)
+            self.assertEqual(symbols['g_armed']['address'], 0x20000034)
+
 
 if __name__ == '__main__':
     unittest.main()

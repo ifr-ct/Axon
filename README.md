@@ -2,9 +2,13 @@
 
 <p align="center"><img src="docs/axon-logo.png" alt="Axon logo" width="620"></p>
 
-**面向 ARM 固件的桌面遥测变量配置工具。** 读取 `.axf` / ELF 的 DWARF 调试信息，按符号路径收藏变量，编排通道并生成小端二进制切换帧。当前为 **V1.3**，应用窗口、可执行文件和工作区统一使用 **Axon** 名称。
+**面向 ARM 固件的桌面遥测变量配置工具。** 读取 `.axf` / ELF 的 DWARF 调试信息，按符号路径收藏变量，编排通道并生成小端二进制切换帧。当前为 **V1.3.1**，应用窗口、可执行文件和工作区统一使用 **Axon** 名称。
 
 Python + pyelftools + pywebview + pyserial 后端配合本地 HTML/CSS/JavaScript 仪表盘；无需前端构建、CDN 或数据库。V1 可生成、复制配置帧，并可通过本机串口或 TCP Client 发送；串口/TCP 下行原始字节可由本机 `127.0.0.1:9000` 代理转发给 VOFA+。UDP 转发尚未接入。
+
+## v1.3.1 修复
+
+- **Keil 压缩可写段独立全局变量解析**：当 Keil `armlink` 对 `RW_IRAM*` 启用 RW 压缩导致 `sh_size` 小于运行期 RAM 跨度时，按 `.symtab` 中对应可写段的 `STT_OBJECT` 符号扩展节区上界，完整恢复 `g_leg_fric_ff` 等独立全局变量/数组，并升级解析缓存版本（`v2_`）自动刷新。
 
 ## v1.3.0 新特性
 
