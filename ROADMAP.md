@@ -22,8 +22,8 @@
 
 ## V2
 
-- **P1 JustFloat + 帧解包器**：原始字节仍零延迟直通 VOFA+；后端旁路解析 `(ts_ms, float[])` 结构化数据，新增 `telemetry/stream.py`。
-- **P2 CSV 记录 + 条件触发**：新增 `telemetry/recorder.py`、`telemetry/trigger.py`，共用带真实变量名的 CSV 写入器，覆盖常态录波与故障黑匣子。
+- [x] **P1 JustFloat + 帧解包器**：原始字节仍零延迟直通 VOFA+；后端旁路解析 `(ts, float[])` 结构化数据，已新增 `telemetry/stream.py`。
+- [ ] **P2 CSV 记录 + 条件触发**：已完成手动 JustFloat CSV 录制（`telemetry/recorder.py`，串口/TCP 共用、VOFA+ 并行、断线即时收尾）；条件触发与故障黑匣子（`telemetry/trigger.py`）待接入。
 - **P3 枚举与位域解析**：离线提取 DWARF 枚举/位域元数据，在监视视图显示状态名和标志位。
 - **P4 受控调参**：先固定写协议、ACK、工作区 Schema 与 MCU 写白名单，再实现 RAM 在线写入；写白名单继续与只读白名单分离。
 

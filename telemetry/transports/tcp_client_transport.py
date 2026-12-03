@@ -185,6 +185,7 @@ class TCPClientTransport(BaseTransport):
                     pass
 
     def _fail(self, message, sock, generation):
+        disconnect_cb = None
         with self.lock:
             if self.stop_event.is_set() or self._generation != generation or sock is not self.sock:
                 return
@@ -192,10 +193,16 @@ class TCPClientTransport(BaseTransport):
             self.connected = False
             self.reconnecting = True
             self.error = message
+            disconnect_cb = self.disconnect_callback
         if sock:
             try:
                 sock.close()
             except OSError:
+                pass
+        if disconnect_cb:
+            try:
+                disconnect_cb(message)
+            except Exception:
                 pass
 
     def disconnect(self):
@@ -217,6 +224,8 @@ class TCPClientTransport(BaseTransport):
             thread.join(timeout=1)
 
     def send(self, payload: bytes) -> bool:
+        disconnect_cb = None
+        disconnect_msg = ''
         with self.lock:
             if not self.connected or not self.sock:
                 self.error = 'TCP connection is not connected.'
@@ -227,14 +236,22 @@ class TCPClientTransport(BaseTransport):
                 sock, self.sock = self.sock, None
                 self.connected = False
                 self.reconnecting = True
-                self.error = f'TCP send failed: {error}'
+                disconnect_msg = f'TCP send failed: {error}'
+                self.error = disconnect_msg
+                disconnect_cb = self.disconnect_callback
                 try:
                     sock.close()
                 except OSError:
                     pass
-                return False
-            self.error = ''
-            return True
+            else:
+                self.error = ''
+                return True
+        if disconnect_cb:
+            try:
+                disconnect_cb(disconnect_msg)
+            except Exception:
+                pass
+        return False
 
     def get_status(self):
         if self.connected and self.config:

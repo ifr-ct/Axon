@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import base64
+from datetime import datetime
 from pathlib import Path
 import os
 import subprocess
@@ -9,6 +10,7 @@ import threading
 from .parser import demo, parse_firmware
 from .onboarding import generate_prompt
 from .protocol import ChannelSlot, RAM_RANGES, in_ram
+from .recorder import CsvRecorder
 from .sdk_generator import (
     PRESERVE_EXISTING_FILES,
     build_sdk_zip,
@@ -43,6 +45,8 @@ class Bridge:
         self.future = None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.manager = TransportManager()
+        self.recorder = CsvRecorder(staging_dir=self.storage.directory / 'recordings')
+        self.manager.set_stream_observers(on_data=self.recorder.feed, on_disconnect=self._on_transport_disconnect)
         self.serial_config = SerialConfig()
         self.tcp_config = TCPClientConfig()
         self.proxy_config = ProxyConfig()
@@ -167,8 +171,12 @@ class Bridge:
             thread, self.watch_thread = self.watch_thread, None
             if thread and thread.is_alive() and thread is not threading.current_thread():
                 thread.join(timeout=2)
+            self.recorder.stop('退出 Axon', wait=True)
             self.manager.disconnect()
             self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _on_transport_disconnect(self, reason):
+        self.recorder.notify_disconnect(f'设备连接已断开（{reason}）')
 
     def _start_parse(self, path, is_reload=False):
         try:
@@ -237,6 +245,7 @@ class Bridge:
                     continue
                 if not self.future and path == self.path and stamp == self.stamp:
                     self.changed = True
+                    self.recorder.stop('检测到固件文件已更新', wait=False)
 
     def _activate_workspace(self, document, path):
         if self.future:
@@ -253,6 +262,7 @@ class Bridge:
         self.serial_config = SerialConfig()
         self.tcp_config = TCPClientConfig()
         self.proxy_config = ProxyConfig()
+        self.recorder.stop('已切换工作区', wait=True)
         self.manager.reset()
         self.firmware, self.path, self.stamp = None, None, None
         self.loading_path = None
@@ -370,6 +380,7 @@ class Bridge:
                 self.ignored_active = False
                 self.ignored_stamp = None
                 self.error = ''
+                self.recorder.stop('固件已重新解析', wait=False)
                 self.persist()
             except Exception as error:
                 was_reload = self.loading_is_reload
@@ -410,6 +421,7 @@ class Bridge:
                     settings=self.settings, loading=bool(self.future), changed=changed,
                     stale_firmware=self.stale_firmware, error=self.error,
                     frame=frame, frame_error=frame_error, transport=transport, logs=list(self.manager.log),
+                    recording=self.recorder.state(),
                     workspace=dict(name=self.workspace_name, path=str(self.workspace_path) if self.workspace_path else None,
                                    generation=self.workspace_generation, firmware_path=self.path,
                                    loading_firmware_path=self.loading_path if self.future else None,
@@ -479,16 +491,79 @@ class Bridge:
             except Exception as error:
                 return {'request_error': str(error)}
 
+    def _record_dialog(self):
+        if not self.window:
+            raise ValueError('浏览器模式下请输入本地 .csv 保存路径。')
+        import webview
+        result = self.window.create_file_dialog(
+            webview.FileDialog.SAVE,
+            file_types=('CSV files (*.csv)',),
+            save_filename=f'axon_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv',
+        )
+        if isinstance(result, (tuple, list)):
+            return result[0] if result else None
+        return result
+
+    def _record_action(self, action, data):
+        if action == 'record_stop':
+            self.recorder.stop('手动停止', wait=True)
+            return None
+        if action == 'record_discard':
+            self.recorder.discard()
+            return None
+        if action == 'record_save':
+            path = str(data.get('path') or '').strip()
+            if not path:
+                path = self._record_dialog()
+                if not path:
+                    self.recorder.discard()
+                    return {**self.snapshot(), 'cancelled': True, 'discarded': True}
+            self.recorder.save_to(path)
+            return None
+        if action != 'record_start':
+            raise ValueError('Unknown recording action.')
+        if self.recorder.is_recording():
+            raise ValueError('当前正在录制 CSV，请先停止当前录制。')
+        if self.recorder.state().get('pending_save'):
+            raise ValueError('上一次录制尚未保存，请先选择保存位置或放弃临时文件。')
+        if self.manager.kind not in ('serial', 'tcp') or not self.manager.transport.connected:
+            raise ValueError('请先连接串口或 TCP 上游后再开始 CSV 录制。')
+        if not self.firmware:
+            raise ValueError('请先加载固件并选择通道后再开始 CSV 录制。')
+        if self.future:
+            raise ValueError('固件正在解析中，请稍候再开始录制。')
+        if self.stale_firmware:
+            raise ValueError('上次固件解析失败，请重新解析有效 .axf 后再开始录制。')
+        if not self.changed and self.path and self.stamp:
+            self.changed = self._current_change()
+        if self.changed:
+            self.recorder.stop('检测到固件文件已更新', wait=False)
+            raise ValueError('固件文件已变更，请先确认更新或忽略后再开始录制。')
+        slots, fingerprint, options = self._frame()
+        self.manager.generate(slots, fingerprint, **options)
+        raw_columns = data.get('columns')
+        if raw_columns is None:
+            selected_columns = list(self.slots)
+        else:
+            if not isinstance(raw_columns, list) or not raw_columns or not all(isinstance(col, str) for col in raw_columns):
+                raise ValueError('请至少选择一个当前监视通道后再开始录制。')
+            selected_columns = list(raw_columns)
+        self.recorder.start(selected_columns, stream_columns=list(self.slots))
+        return None
+
     def _action(self, action, data):
         if action.startswith('workspace_'):
             return self._workspace_action(action, data)
         if action.startswith('sdk_'):
             return self._sdk_action(action, data)
+        if action.startswith('record_'):
+            return self._record_action(action, data)
         if action == 'state':
             return
         if action == 'demo':
             if self.future:
                 raise ValueError('Wait for the current parse to finish.')
+            self.recorder.stop('已切换到示例固件', wait=True)
             self.firmware, self.path, self.stamp = demo(), None, None
             self.firmware_revision += 1
             self.changed = False
@@ -525,6 +600,7 @@ class Bridge:
                     raise ValueError('Confirm that the current .axf has been flashed before re-parsing.')
             try:
                 self._start_parse(path, is_reload=is_reload)
+                self.recorder.stop('固件正在重新加载', wait=True)
                 self.error = ''
             except OSError as error:
                 if is_reload:
@@ -569,10 +645,12 @@ class Bridge:
         elif action == 'transport_connect':
             kind = data.get('kind')
             if kind == 'mock':
+                self.recorder.stop('已切换通信链路', wait=True)
                 self.manager.connect('mock')
             elif kind == 'serial':
                 config = SerialConfig.from_dict(data.get('config'))
                 proxy_config = ProxyConfig.from_dict(data['proxy']) if data.get('proxy') is not None else None
+                self.recorder.stop('已切换通信链路', wait=True)
                 self.manager.connect('serial', config, proxy_config)
                 self.serial_config = config
                 self.transport_config = {**self.transport_config, 'serial': config.to_dict()}
@@ -583,6 +661,7 @@ class Bridge:
             elif kind == 'tcp':
                 config = TCPClientConfig.from_dict(data.get('config'))
                 proxy_config = ProxyConfig.from_dict(data['proxy']) if data.get('proxy') is not None else self.proxy_config
+                self.recorder.stop('已切换通信链路', wait=True)
                 self.manager.connect('tcp', config, proxy_config)
                 self.tcp_config = config
                 self.proxy_config = proxy_config
@@ -592,6 +671,7 @@ class Bridge:
             else:
                 raise ValueError('Unknown transport type.')
         elif action == 'transport_disconnect':
+            self.recorder.stop('已手动断开连接', wait=True)
             self.manager.disconnect()
         elif action == 'ignore_change':
             if not self.changed:
@@ -610,6 +690,8 @@ class Bridge:
         elif action in ('generate', 'send'):
             slots, fingerprint, options = self._frame()
             if action == 'send':
+                if self.recorder.is_recording():
+                    raise ValueError('CSV 录制进行中，已暂停下发新的槽位配置帧，请先停止录制。')
                 if self.future:
                     raise ValueError('Wait for the current firmware parse to finish.')
                 if self.stale_firmware:

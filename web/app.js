@@ -46,6 +46,10 @@ let lastLoadingFirmwarePath = '';
 let workspaceDialogAction = 'open';
 const openBranches = new Set();
 const searchBranchOverrides = new Map();
+const recordExcluded = new Set();
+let lastRecordPickerKey = '';
+const FAVORITES_PAGE_SIZE = 7;
+let favoritesPage = 1;
 
 function toast(message) {
   $('#toast').textContent = message;
@@ -62,29 +66,33 @@ async function request(action, data = {}) {
   return result;
 }
 
+function applySnapshot(next) {
+  if (next.firmware?.symbols_unchanged && state?.firmware?.revision === next.firmware.revision && Array.isArray(state.firmware.symbols)) {
+    next.firmware = {...next.firmware, symbols: state.firmware.symbols};
+    delete next.firmware.symbols_unchanged;
+  }
+  const lightState = state?.firmware ? {...state, firmware: {...state.firmware, symbols: undefined}} : state;
+  const lightNext = next.firmware ? {...next, firmware: {...next.firmware, symbols: undefined}} : next;
+  const serialized = JSON.stringify(lightNext);
+  if (serialized !== lastSnapshot) {
+    const oldError = state?.error;
+    const wasChanged = state?.changed;
+    const workspaceOnly = lightState && JSON.stringify({...lightState, workspace:undefined}) === JSON.stringify({...lightNext, workspace:undefined});
+    state = next;
+    lastSnapshot = serialized;
+    if (workspaceOnly) renderWorkspace();
+    else render();
+    if (state.error && state.error !== oldError) toast(state.error);
+    if (state.changed && !wasChanged) openReparseDialog();
+  }
+}
+
 async function api(action, data = {}, silent = false) {
   if (busy) return;
   busy = true;
   try {
     const next = await request(action, data);
-    if (next.firmware?.symbols_unchanged && state?.firmware?.revision === next.firmware.revision && Array.isArray(state.firmware.symbols)) {
-      next.firmware = {...next.firmware, symbols: state.firmware.symbols};
-      delete next.firmware.symbols_unchanged;
-    }
-    const lightState = state?.firmware ? {...state, firmware: {...state.firmware, symbols: undefined}} : state;
-    const lightNext = next.firmware ? {...next, firmware: {...next.firmware, symbols: undefined}} : next;
-    const serialized = JSON.stringify(lightNext);
-    if (serialized !== lastSnapshot) {
-      const oldError = state?.error;
-      const wasChanged = state?.changed;
-      const workspaceOnly = lightState && JSON.stringify({...lightState, workspace:undefined}) === JSON.stringify({...lightNext, workspace:undefined});
-      state = next;
-      lastSnapshot = serialized;
-      if (workspaceOnly) renderWorkspace();
-      else render();
-      if (state.error && state.error !== oldError) toast(state.error);
-      if (state.changed && !wasChanged) openReparseDialog();
-    }
+    applySnapshot(next);
     return next;
   } catch (error) {
     if (!silent) toast(error.message);
@@ -133,12 +141,88 @@ function render() {
   $('#byte-count').textContent = state.frame ? ` / ${state.frame.size} BYTES` : '';
   renderPayload();
   const transport = state.transport && typeof state.transport === 'object' ? state.transport : null;
-  $('#send').disabled = !state.frame || !transport?.connected || !!state.loading || !!state.changed || !!state.stale_firmware;
+  const recordingActive = !!state.recording?.active;
+  $('#send').disabled = !state.frame || !transport?.connected || !!state.loading || !!state.changed || !!state.stale_firmware || recordingActive;
+  $('#send').title = recordingActive ? 'CSV 录制进行中，已暂停下发新槽位配置帧' : '';
   $('#send-label').textContent = transport?.kind === 'serial' ? '串口发送' : transport?.kind === 'tcp' ? 'TCP 发送' : '模拟发送';
   $('#transport-status').textContent = transport ? transport.status : 'Backend outdated · 请关闭旧窗口并重新运行 start.bat';
+  renderRecording();
   renderConnections();
   $('#log-count').textContent = state.logs.length;
   $('#log-output').textContent = state.logs.length ? state.logs.map((line, i) => `${i + 1}. ${line}`).join('\n') : '尚无发送记录。';
+}
+
+function selectedRecordColumns() {
+  const slots = Array.isArray(state?.slots) ? state.slots : [];
+  for (const path of [...recordExcluded]) {
+    if (!slots.includes(path)) recordExcluded.delete(path);
+  }
+  return slots.filter(path => !recordExcluded.has(path));
+}
+
+function renderRecording() {
+  const rec = state?.recording || {};
+  const transport = state?.transport && typeof state.transport === 'object' ? state.transport : null;
+  const active = !!rec.active;
+  const pendingSave = !active && !!rec.pending_save;
+  const hasError = !active && !!rec.error;
+  const hasEnded = !active && !!rec.end_reason;
+  const dotClass = active ? 'rec-blink' : hasError ? 'red' : pendingSave || hasEnded ? 'amber' : 'gray';
+  const framesText = Number(rec.frames_written || 0).toLocaleString();
+  const label = active ? `REC · ${framesText} 帧` : pendingSave ? `待保存 · ${framesText} 帧` : hasError ? '异常结束' : hasEnded ? '已结束' : '未录制';
+  $('#record-state').classList.toggle('recording-pill', active);
+  $('#record-state').innerHTML = `<b class="status-dot ${dotClass}"></b>${esc(label)}`;
+
+  const topRecPill = $('#top-rec-pill');
+  topRecPill.classList.toggle('hidden', !active);
+  if (active) {
+    topRecPill.innerHTML = `<b class="status-dot rec-blink"></b>REC · ${framesText} 帧`;
+  }
+
+  const slots = Array.isArray(state?.slots) ? state.slots : [];
+  const selected = selectedRecordColumns();
+  const pickerDisabled = active || pendingSave;
+  const activeCols = active && Array.isArray(rec.columns) ? rec.columns : selected;
+  $('#record-selected-count').textContent = `录制通道 (${activeCols.length}/${slots.length})`;
+  $('#record-select-all').disabled = pickerDisabled || !slots.length || selected.length === slots.length;
+  $('#record-select-none').disabled = pickerDisabled || !slots.length || selected.length === 0;
+
+  const pickerKey = JSON.stringify([slots, pickerDisabled, activeCols]);
+  if (pickerKey !== lastRecordPickerKey) {
+    lastRecordPickerKey = pickerKey;
+    const listEl = $('#record-channel-list');
+    if (!slots.length) {
+      listEl.innerHTML = '<div class="empty">加入监视通道后，可在此勾选要写入 CSV 的通道。</div>';
+    } else {
+      const activeSet = new Set(activeCols);
+      listEl.innerHTML = slots.map((path, index) => {
+        const checked = activeSet.has(path);
+        const disabledAttr = pickerDisabled ? 'disabled' : '';
+        const disabledClass = pickerDisabled ? ' is-disabled' : '';
+        return `<label class="record-channel-chip${disabledClass}" title="${esc(path)}"><input type="checkbox" data-record-col="${esc(path)}" ${checked ? 'checked' : ''} ${disabledAttr}><span>CH${index}</span><code>${esc(path)}</code></label>`;
+      }).join('');
+    }
+  }
+
+  const linked = (transport?.kind === 'serial' || transport?.kind === 'tcp') && !!transport.connected;
+  const canRecord = linked && !!state.firmware && !state.loading && !state.changed && !state.stale_firmware && !!state.frame && selected.length > 0 && !active && !pendingSave;
+  $('#record-start').disabled = !canRecord;
+  $('#record-stop').disabled = !active;
+  $('#record-save').disabled = !pendingSave;
+  $('#record-discard').disabled = !pendingSave;
+
+  let hint = '勾选要记录的通道后，点击「开始录制」立即缓存帧数据；停止后再选择保存位置。';
+  if (active) hint = 'CSV 录制进行中（已缓存到临时文件，每秒刷盘）；期间暂停下发新的槽位配置帧。';
+  else if (pendingSave) hint = '本次录制已完成，请点击「选择保存位置」导出 .csv，或放弃临时缓存文件。';
+  else if (hasError) hint = rec.end_reason || rec.error;
+  else if (!linked) hint = transport?.reconnecting ? 'TCP 正在重连；请等待连上并确认通道后再开始录制。' : '请先连接串口或 TCP 上游，再开始 CSV 录制。';
+  else if (!state.firmware || state.loading) hint = '请先等待当前固件解析完成。';
+  else if (state.changed || state.stale_firmware) hint = '请先确认并重新解析当前固件后，再开始 CSV 录制。';
+  else if (!state.frame) hint = '请先配置有效的遥测通道后再开始 CSV 录制。';
+  else if (!selected.length) hint = '请至少勾选 1 个当前监视通道后再开始录制。';
+  const hintEl = $('#record-hint');
+  hintEl.textContent = hint;
+  hintEl.classList.toggle('error-text', hasError);
 }
 
 function renderConnections() {
@@ -247,10 +331,19 @@ function openReparseDialog() {
 }
 
 function renderFavorites(symbols) {
-  $('#favorites-list').innerHTML = state.favorites.filter((path) => matches(symbols.get(path), path)).map((path) => {
+  const filtered = state.favorites.filter((path) => matches(symbols.get(path), path));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / FAVORITES_PAGE_SIZE));
+  favoritesPage = Math.min(Math.max(1, favoritesPage), totalPages);
+  const start = (favoritesPage - 1) * FAVORITES_PAGE_SIZE;
+  const visible = filtered.slice(start, start + FAVORITES_PAGE_SIZE);
+  $('#favorites-list').innerHTML = visible.map((path) => {
     const s = symbols.get(path), selected = state.slots.includes(path);
     return `<div class="favorite-row"><span class="type-icon ${s?.type === 'bool' ? 'bool' : s?.type_id ? 'int' : 'float'}">${s ? typeLabel(s) : '?'}</span><div class="variable-info"><div class="variable-name ${!s ? 'missing' : ''}" title="${esc(path)}">${esc(path)}</div><div class="variable-address">${s ? `${address(s.address)} · ${s.type}` : 'Missing · 等待符号重新匹配'}</div></div><button class="pill ${selected ? 'selected' : ''}" data-action="toggle-slot" data-path="${esc(path)}" ${!s || !s.valid ? 'disabled' : ''}><b class="status-dot ${!s || !s.valid ? 'amber' : selected ? '' : 'gray'}"></b>${!s ? 'Missing' : !s.valid ? 'RAM' : selected ? 'Added' : '＋ Add'}</button><button class="remove-fav" data-action="favorite" data-path="${esc(path)}" title="取消收藏" aria-label="取消收藏">×</button></div>`;
   }).join('') || empty(state.favorites.length ? '没有匹配的收藏变量。' : '点击变量旁的 ☆，收藏常用变量。');
+  $('#favorites-pager').classList.toggle('hidden', filtered.length <= FAVORITES_PAGE_SIZE);
+  $('#favorites-page-info').textContent = `第 ${favoritesPage} / ${totalPages} 页`;
+  $('#favorites-prev').disabled = favoritesPage <= 1;
+  $('#favorites-next').disabled = favoritesPage >= totalPages;
 }
 
 function renderTree() {
@@ -453,8 +546,19 @@ $('#confirm-reparse').onclick = async () => {
 };
 $('#search').addEventListener('input', () => {
   searchBranchOverrides.clear();
+  favoritesPage = 1;
   if (state) { renderFavorites(symbolMap()); renderTree(); }
 });
+$('#favorites-prev').onclick = () => {
+  if (!state) return;
+  favoritesPage = Math.max(1, favoritesPage - 1);
+  renderFavorites(symbolMap());
+};
+$('#favorites-next').onclick = () => {
+  if (!state) return;
+  favoritesPage += 1;
+  renderFavorites(symbolMap());
+};
 document.addEventListener('keydown', (e) => { if (e.key === '/' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) { e.preventDefault(); $('#search').focus(); } });
 $('#clear-slots').onclick = () => api('slots', {paths:[]});
 $('#copy-hex').onclick = () => copy('hex');
@@ -929,6 +1033,109 @@ $('#sdk-dir-form').onsubmit = async (event) => {
     toast(error.message);
   }
 };
+
+$('#record-channel-list').onchange = (event) => {
+  const input = event.target.closest('input[data-record-col]');
+  if (!input) return;
+  const col = input.dataset.recordCol;
+  if (input.checked) recordExcluded.delete(col);
+  else recordExcluded.add(col);
+  renderRecording();
+};
+
+$('#record-select-all').onclick = () => {
+  recordExcluded.clear();
+  renderRecording();
+};
+
+$('#record-select-none').onclick = () => {
+  for (const path of (state?.slots || [])) recordExcluded.add(path);
+  renderRecording();
+};
+
+async function discardCancelledRecording() {
+  if (!state?.recording?.pending_save) return;
+  const result = await api('record_discard');
+  if (result) toast('已取消保存，已自动放弃本次录制');
+}
+
+async function triggerRecordSave() {
+  const rec = state?.recording || {};
+  if (!rec.pending_save) return;
+  if (state?.workspace?.native_dialog) {
+    try {
+      const result = await request('record_save', {});
+      if (result?.cancelled) {
+        applySnapshot(result);
+        toast('已取消保存，已自动放弃本次录制');
+        return;
+      }
+      applySnapshot(result);
+      toast(`已保存 CSV：${result.recording?.path || ''}`);
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+  const cols = Array.isArray(rec.columns) ? rec.columns.length : 0;
+  const frames = Number(rec.frames_written || 0).toLocaleString();
+  $('#record-save-summary').textContent = `本次共录制 ${frames} 帧（${cols} 列），请输入要保存的新 .csv 路径；取消将自动放弃本次录制。`;
+  $('#record-save-dialog').showModal();
+  $('#record-file-path').focus();
+}
+
+$('#record-start').onclick = async () => {
+  const columns = selectedRecordColumns();
+  if (!columns.length) {
+    toast('请至少勾选 1 个当前监视通道后再开始录制。');
+    return;
+  }
+  const result = await api('record_start', { columns });
+  if (result) toast(`开始录制（${columns.length} 列）`);
+};
+
+$('#record-stop').onclick = async () => {
+  const result = await api('record_stop');
+  if (!result) return;
+  toast(`已停止录制（共 ${Number(result.recording?.frames_written || 0).toLocaleString()} 帧）`);
+  if (result.recording?.pending_save) await triggerRecordSave();
+};
+
+$('#record-save').onclick = async () => {
+  await triggerRecordSave();
+};
+
+$('#record-discard').onclick = async () => {
+  const result = await api('record_discard');
+  if (result) toast('已放弃未保存的临时录制文件');
+};
+
+$('#cancel-record-save').onclick = async () => {
+  $('#record-save-dialog').close();
+  await discardCancelledRecording();
+};
+$('#record-save-dialog').addEventListener('cancel', async (event) => {
+  event.preventDefault();
+  $('#record-save-dialog').close();
+  await discardCancelledRecording();
+});
+$('#record-save-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const path = $('#record-file-path').value.trim();
+  if (!path) {
+    toast('请输入有效的 .csv 保存路径。');
+    return;
+  }
+  try {
+    const result = await request('record_save', { path });
+    applySnapshot(result);
+    $('#record-save-dialog').close();
+    toast(`已保存 CSV：${result.recording?.path || ''}`);
+  } catch (error) {
+    toast(error.message);
+  }
+};
+
 api('state');
 setInterval(() => {
   if (!busy) api('state', state?.firmware?.revision != null ? {firmware_revision: state.firmware.revision} : {}, true);

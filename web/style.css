@@ -483,6 +483,30 @@ main {
   background: var(--status-danger);
 }
 
+@keyframes rec-blink {
+  0%, 49% {
+    opacity: 1;
+    box-shadow: 0 0 0 3px var(--status-danger-soft);
+  }
+  50%, 100% {
+    opacity: 0.28;
+    box-shadow: none;
+  }
+}
+
+.status-dot.rec-blink {
+  background: var(--status-danger);
+  animation: rec-blink 1s infinite;
+}
+
+.pill.recording-pill {
+  border-color: rgba(244, 63, 94, 0.42);
+  background: var(--status-danger-soft);
+  color: var(--text-primary);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
 .workspace-switcher {
   position: relative;
 }
@@ -960,6 +984,21 @@ footer b {
 .favorite-row:last-child {
   border-bottom: 0;
   padding-bottom: 2px;
+}
+
+.favorites-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.favorites-pager .text-btn {
+  padding: 4px 10px;
+  font-size: 11px;
 }
 
 .type-icon {
@@ -1673,7 +1712,7 @@ footer b {
   margin: 8px 0 18px;
 }
 
-label:has(> input:disabled),
+label:not(.record-channel-chip):has(> input:disabled),
 .settings-grid label,
 .connection-grid label {
   display: flex;
@@ -1685,7 +1724,7 @@ label:has(> input:disabled),
 
 .connection-grid input,
 .connection-grid select,
-label > input:disabled,
+label:not(.record-channel-chip) > input:disabled,
 .settings-grid input,
 .settings-grid textarea,
 #preset-name {
@@ -2385,6 +2424,121 @@ dialog p {
   .load-card h2 {
     font-size: 28px;
   }
+}
+
+.tree-card,
+.frame-card,
+.record-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  padding: 20px;
+}
+
+.record-picker {
+  margin-top: 12px;
+}
+
+.record-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.record-picker-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.record-picker-tools .text-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.record-channel-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 120px;
+  overflow: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+
+.record-channel-list .empty {
+  width: 100%;
+  padding: 6px 4px;
+}
+
+.record-channel-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.record-channel-chip.is-disabled {
+  opacity: 0.68;
+  cursor: not-allowed;
+}
+
+.record-channel-chip input {
+  width: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent-cyan);
+}
+
+.record-channel-chip span {
+  color: var(--accent-cyan);
+  font-weight: 600;
+}
+
+.record-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.record-dialog label {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.record-dialog input {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+#record-hint {
+  margin: 10px 0 0;
+}
+
+#record-hint.error-text {
+  color: var(--status-danger);
 }
 
 @media (max-width: 1150px) {

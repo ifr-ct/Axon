@@ -17,6 +17,12 @@ class TransportManager:
         self.tcp_config = TCPClientConfig()
         self.proxy_config = ProxyConfig()
         self.proxy = None
+        self._receive_observer = None
+        self._disconnect_observer = None
+
+    def set_stream_observers(self, on_data=None, on_disconnect=None):
+        self._receive_observer = on_data
+        self._disconnect_observer = on_disconnect
 
     def connect(self, kind, config=None, proxy_config=None):
         if kind not in ('mock', 'serial', 'tcp'):
@@ -31,6 +37,7 @@ class TransportManager:
             tcp_config = TCPClientConfig.from_dict(config)
             proxy_config = ProxyConfig.from_dict(proxy_config) if proxy_config is not None else self.proxy_config
         self.transport.on_receive(None)
+        self.transport.on_disconnect(None)
         self.transport.disconnect()
         self.stop_proxy()
         if kind == 'mock':
@@ -39,6 +46,7 @@ class TransportManager:
         elif kind == 'serial':
             transport = SerialTransport()
             transport.on_receive(self._on_receive)
+            transport.on_disconnect(self._on_disconnect)
             connected = transport.connect(serial_config)
             if connected and serial_proxy_config is not None:
                 self.proxy_config = serial_proxy_config
@@ -48,6 +56,7 @@ class TransportManager:
             self.proxy_config = proxy_config
             transport = TCPClientTransport()
             transport.on_receive(self._on_receive)
+            transport.on_disconnect(self._on_disconnect)
             connected = transport.connect(tcp_config)
             if connected or transport.reconnecting:
                 self.start_proxy(proxy_config)
@@ -58,6 +67,7 @@ class TransportManager:
 
     def disconnect(self):
         self.transport.on_receive(None)
+        self.transport.on_disconnect(None)
         self.transport.disconnect()
         self.stop_proxy()
         self.error = ''
@@ -85,6 +95,20 @@ class TransportManager:
     def _on_receive(self, payload: bytes):
         if self.proxy:
             self.proxy.broadcast(payload)
+        observer = self._receive_observer
+        if observer:
+            try:
+                observer(payload)
+            except Exception:
+                pass
+
+    def _on_disconnect(self, reason: str):
+        observer = self._disconnect_observer
+        if observer:
+            try:
+                observer(reason)
+            except Exception:
+                pass
 
     def generate(self, slots, fingerprint, **options):
         return encode(slots, fingerprint, **options)

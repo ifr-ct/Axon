@@ -95,16 +95,23 @@ class SerialTransport(BaseTransport):
                     pass
 
     def _fail(self, message, port):
+        disconnect_cb = None
         with self.lock:
             if self.stop_event.is_set() or port is not self.port:
                 return
             self.port = None
             self.connected = False
             self.error = message
+            disconnect_cb = self.disconnect_callback
         try:
             port.close()
         except (serial.SerialException, OSError):
             pass
+        if disconnect_cb:
+            try:
+                disconnect_cb(message)
+            except Exception:
+                pass
 
     def disconnect(self):
         self.stop_event.set()
@@ -123,6 +130,8 @@ class SerialTransport(BaseTransport):
             thread.join(timeout=1)
 
     def send(self, payload: bytes) -> bool:
+        disconnect_cb = None
+        disconnect_msg = ''
         with self.lock:
             if not self.connected or not self.port:
                 self.error = 'Serial port is not connected.'
@@ -136,14 +145,22 @@ class SerialTransport(BaseTransport):
                 self.stop_event.set()
                 port, self.port = self.port, None
                 self.connected = False
-                self.error = f'Serial send failed: {error}'
+                disconnect_msg = f'Serial send failed: {error}'
+                self.error = disconnect_msg
+                disconnect_cb = self.disconnect_callback
                 try:
                     port.close()
                 except (serial.SerialException, OSError):
                     pass
-                return False
-            self.error = ''
-            return True
+            else:
+                self.error = ''
+                return True
+        if disconnect_cb:
+            try:
+                disconnect_cb(disconnect_msg)
+            except Exception:
+                pass
+        return False
 
     def get_status(self):
         if self.connected and self.config:

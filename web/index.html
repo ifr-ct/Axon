@@ -20,7 +20,7 @@
       <button class="nav" data-view="settings" title="协议设置" aria-label="协议设置"><i data-icon="settings"></i></button>
     </div>
     <button id="reload" class="nav bottom" title="重新加载固件" aria-label="重新加载固件"><i data-icon="reload"></i></button>
-    <div class="sidebar-caption">V1.3.1</div>
+    <div class="sidebar-caption">V1.4.0</div>
   </aside>
   <main>
     <header class="topbar">
@@ -38,7 +38,7 @@
         </span>
         <button id="open-integration" class="integration-entry" title="生成可嵌入工程的 C99 固件接入库，并查看协议与易错点说明"><i data-icon="file"></i>固件接入库</button>
       </div>
-      <div class="top-status"><button id="change-alert" class="icon-btn" title="固件文件未变更" aria-label="固件更新状态"><i data-icon="bell"></i><span class="dot hidden"></span></button><span id="firmware-pill" class="pill"><b class="status-dot gray"></b>No firmware</span><button id="theme-toggle" class="icon-btn" title="切换浅色模式" aria-label="切换浅色模式"><i data-icon="sun"></i></button><div class="workspace-switcher"><button id="workspace-toggle" class="workspace-toggle" aria-haspopup="true" aria-expanded="false"><b id="workspace-save-dot" class="status-dot"></b><span id="workspace-name">默认工作区</span><span class="workspace-chevron">⌄</span></button><div id="workspace-menu" class="workspace-menu hidden"><div class="workspace-menu-heading"><span>WORKSPACE</span><span id="workspace-save-label">已保存</span></div><div id="workspace-location" class="workspace-location"></div><div id="workspace-save-error" class="error-text"></div><button data-workspace-action="new">＋ 新建工作区…</button><button data-workspace-action="open">↗ 打开 .axon…</button><button data-workspace-action="save_as">另存为…</button><button data-workspace-action="save">立即保存</button><button data-workspace-action="reveal">在资源管理器中定位</button><div class="workspace-menu-heading recent-heading">RECENT WORKSPACES</div><div id="recent-workspaces"></div></div></div></div>
+      <div class="top-status"><span id="top-rec-pill" class="pill recording-pill hidden"><b class="status-dot rec-blink"></b>REC</span><button id="change-alert" class="icon-btn" title="固件文件未变更" aria-label="固件更新状态"><i data-icon="bell"></i><span class="dot hidden"></span></button><span id="firmware-pill" class="pill"><b class="status-dot gray"></b>No firmware</span><button id="theme-toggle" class="icon-btn" title="切换浅色模式" aria-label="切换浅色模式"><i data-icon="sun"></i></button><div class="workspace-switcher"><button id="workspace-toggle" class="workspace-toggle" aria-haspopup="true" aria-expanded="false"><b id="workspace-save-dot" class="status-dot"></b><span id="workspace-name">默认工作区</span><span class="workspace-chevron">⌄</span></button><div id="workspace-menu" class="workspace-menu hidden"><div class="workspace-menu-heading"><span>WORKSPACE</span><span id="workspace-save-label">已保存</span></div><div id="workspace-location" class="workspace-location"></div><div id="workspace-save-error" class="error-text"></div><button data-workspace-action="new">＋ 新建工作区…</button><button data-workspace-action="open">↗ 打开 .axon…</button><button data-workspace-action="save_as">另存为…</button><button data-workspace-action="save">立即保存</button><button data-workspace-action="reveal">在资源管理器中定位</button><div class="workspace-menu-heading recent-heading">RECENT WORKSPACES</div><div id="recent-workspaces"></div></div></div></div>
     </header>
     <div class="heading"><div><div class="eyebrow">EMBEDDED WORKSPACE</div><h1 id="page-title">Axon telemetry configuration<span> control, with clarity.</span></h1><p>从固件符号到遥测通道，让每个字节清晰可见。</p></div><span class="pill"><b class="status-dot"></b>Local workspace</span></div>
     <div id="workspace" class="workspace">
@@ -55,13 +55,14 @@
           <div class="metrics"><div><span>Channels</span><strong id="metric-channels">0 <small>/ 12</small></strong></div><div><span>Frame size</span><strong id="metric-size">— <small>B</small></strong></div><div><span>CRC16 · MODBUS</span><strong id="metric-crc">—</strong></div><div><span>RAM check</span><strong id="metric-ram">—</strong></div></div>
           <div class="overview-bottom"><div><div class="small-label">ACTIVE CHANNELS</div><div id="channel-preview" class="preview">Select symbols to get started</div></div><div class="round-buttons"><button id="copy-hex" class="black-circle" title="复制 HEX" aria-label="复制 HEX"><i data-icon="copy"></i></button><button id="copy-c" class="black-circle" title="复制 C 数组" aria-label="复制 C 数组">{ }</button></div></div>
         </article>
-        <section class="favorites-section"><div class="section-heading"><h2>Favorites <span id="favorites-count">0</span></h2><span class="muted tiny">始终绑定符号路径</span></div><div id="favorites-list"></div></section>
+        <section class="favorites-section"><div class="section-heading"><h2>Favorites <span id="favorites-count">0</span></h2><span class="muted tiny">始终绑定符号路径</span></div><div id="favorites-list"></div><div id="favorites-pager" class="favorites-pager hidden"><button type="button" id="favorites-prev" class="text-btn">上一页</button><span id="favorites-page-info" class="tiny muted">第 1 / 1 页</span><button type="button" id="favorites-next" class="text-btn">下一页</button></div></section>
         <section class="presets-section"><div class="section-heading"><h2>Channel presets</h2><button id="save-preset" class="text-btn">＋ 保存当前</button></div><div id="presets-list"></div></section>
       </section>
       <section class="right-column">
         <div class="panel-caption"><span><b class="status-dot"></b> SYMBOL EXPLORER</span><span id="symbol-count">0 symbols</span></div>
         <article class="tree-card"><div class="section-heading tree-heading"><div><h2>Firmware variables <span class="chip">RAM</span></h2><p class="muted tiny">展开结构体 · 收藏变量 · 配置通道</p></div><label class="search tree-search"><i data-icon="search"></i><input id="search" placeholder="Search symbol or 0x address..." aria-label="Search symbols"><kbd>/</kbd></label></div><div id="symbol-tree" class="symbol-tree"><div class="empty-state"><svg class="empty-wave" viewBox="0 0 64 36" aria-hidden="true"><defs><linearGradient id="empty-grad" x1="4" y1="26" x2="60" y2="10" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3B82F6"/><stop offset="50%" stop-color="#22D3EE"/><stop offset="100%" stop-color="#9D6BFF"/></linearGradient></defs><path d="M4 20h12l5-10 7 18 7-22 6 14 5-6h14" fill="none" stroke="url(#empty-grad)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="20" r="2.2" fill="#3B82F6"/><circle cx="60" cy="14" r="2.2" fill="#9D6BFF"/></svg><h3>Your firmware, explored.</h3><p>加载 .axf 文件或示例符号，<br>开始构建遥测通道。</p><button class="button" id="empty-demo">Explore demo ↗</button></div></div><div id="parser-notes" class="parser-notes"></div></article>
         <article class="frame-card"><div class="section-heading"><div><h2>Frame inspector <span class="live-label">LIVE</span></h2><p class="muted tiny">拖拽排序，或使用方向按钮调整通道</p></div><button id="clear-slots" class="text-btn muted">清空</button></div><div id="slots-list" class="slots-list"></div><div class="frame-label"><span class="small-label">BINARY PAYLOAD <span id="byte-count"></span></span><button id="copy-output" class="text-btn">复制 <i data-icon="copy"></i></button></div><div id="frame-error" class="error-text"></div><div id="payload" class="payload">等待选择通道…</div><div class="legend"><span><b class="legend-dot header-color"></b>Header / Cmd</span><span><b class="legend-dot fingerprint-color"></b>Fingerprint</span><span><b class="legend-dot slot-color"></b>Channels</span><span><b class="legend-dot crc-color"></b>CRC16</span></div><div class="send-row"><span id="transport-status" class="tiny muted">Mock connected</span><button id="send" class="button"><span id="send-label">模拟发送</span> <span>↗</span></button></div><details id="send-log"><summary>发送日志 <span id="log-count">0</span></summary><pre id="log-output">尚无发送记录。</pre></details></article>
+        <article id="record-card" class="record-card"><div class="section-heading"><div><h2>CSV 记录 <span class="chip">JustFloat</span></h2><p class="muted tiny">先缓存录制后选择保存位置，VOFA+ 代理不受影响</p></div><span id="record-state" class="pill"><b class="status-dot gray"></b>未录制</span></div><div class="record-picker"><div class="record-picker-head"><span id="record-selected-count" class="tiny muted">录制通道 (0/0)</span><div class="record-picker-tools"><button type="button" id="record-select-all" class="text-btn">全选</button><button type="button" id="record-select-none" class="text-btn">全不选</button></div></div><div id="record-channel-list" class="record-channel-list"><div class="empty">加入监视通道后，可在此勾选要写入 CSV 的通道。</div></div></div><div class="record-actions"><button type="button" id="record-start" class="button" disabled>开始录制</button><button type="button" id="record-stop" class="text-btn" disabled>停止录制</button><button type="button" id="record-save" class="text-btn" disabled>选择保存位置</button><button type="button" id="record-discard" class="text-btn" disabled>放弃</button></div><p id="record-hint" class="tiny muted">连接串口或 TCP 并配置有效通道后，勾选通道即可直接开始录制。</p></article>
         <div class="format-switch" aria-label="输出格式"><button data-format="hex" class="selected">HEX</button><button data-format="c_array">C-Array</button><button data-format="python">Python Bytes</button></div>
       </section>
     </div>
@@ -153,6 +154,23 @@
       <div class="dialog-actions">
         <button id="cancel-sdk-dir" type="button" class="text-btn">取消</button>
         <button class="button" type="submit">确认导出</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="record-save-dialog" class="update-dialog record-dialog">
+    <form id="record-save-form">
+      <div class="update-dialog-head">
+        <span class="update-icon"><i data-icon="file"></i></span>
+        <div>
+          <div class="eyebrow">CSV RECORDING · SAVE AS</div>
+          <h2>选择 CSV 保存位置</h2>
+        </div>
+      </div>
+      <p id="record-save-summary" class="update-warning">录制已缓存到本地临时文件，请输入新的 .csv 保存路径；取消将自动放弃本次录制。</p>
+      <label id="record-path-label">保存路径（新建 .csv，已存在文件不会覆盖）<input id="record-file-path" placeholder="D:\Logs\axon_telemetry.csv" required></label>
+      <div class="dialog-actions">
+        <button id="cancel-record-save" type="button" class="text-btn">取消（放弃录制）</button>
+        <button id="confirm-record-save" class="button" type="submit">保存 CSV</button>
       </div>
     </form>
   </dialog>
