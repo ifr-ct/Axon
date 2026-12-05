@@ -7,11 +7,16 @@ import secrets
 import sys
 import threading
 import traceback
+from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from telemetry.bridge import Bridge
 
 ROOT = Path(__file__).resolve().parent / 'web'
+
+
+class _DaemonHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 
 def make_server(bridge, port=0):
@@ -22,24 +27,57 @@ def make_server(bridge, port=0):
             pass
 
         def do_GET(self):
+            parsed = urlparse(self.path)
+            route = parsed.path
+            if route == '/api/scope-stream':
+                query_token = (parse_qs(parsed.query).get('token') or [''])[0]
+                if self.headers.get('X-Api-Token') != token and query_token != token:
+                    self.send_error(403)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                sub, snap = bridge.scope.subscribe()
+                try:
+                    self.wfile.write(snap)
+                    self.wfile.flush()
+                    while True:
+                        packets = bridge.scope.poll_subscriber(sub, timeout=0.5)
+                        if packets is None:
+                            break
+                        for pkt in packets:
+                            self.wfile.write(pkt)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    bridge.scope.unsubscribe(sub)
+                return
+
             files = {
                 '/': ('index.html', 'text/html'),
                 '/app.js': ('app.js', 'text/javascript'),
+                '/scope.js': ('scope.js', 'text/javascript'),
                 '/style.css': ('style.css', 'text/css'),
+                '/vendor/uPlot.iife.min.js': ('vendor/uPlot.iife.min.js', 'text/javascript'),
+                '/vendor/uPlot.min.css': ('vendor/uPlot.min.css', 'text/css'),
                 '/axon.ico': ('axon.ico', 'image/x-icon'),
                 '/favicon.ico': ('axon.ico', 'image/x-icon'),
             }
-            route = self.path.split('?')[0]
             if route not in files:
                 self.send_error(404)
                 return
             filename, mime = files[route]
-            content = (ROOT / filename).read_bytes()
-            if mime.startswith('text/'):
+            file_path = ROOT / filename
+            if not file_path.is_file():
+                self.send_error(404)
+                return
+            content = file_path.read_bytes()
+            if filename == 'index.html':
                 content = content.replace(b'__API_TOKEN__', token.encode())
-                content_type = mime + '; charset=utf-8'
-            else:
-                content_type = mime
+            content_type = mime + '; charset=utf-8' if mime.startswith('text/') else mime
             self.send_response(200)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(content)))
@@ -54,7 +92,7 @@ def make_server(bridge, port=0):
                 return
             try:
                 size = int(self.headers.get('Content-Length', 0))
-                if not 0 < size <= 1048576:
+                if not 0 < size <= 33554432:
                     raise ValueError('Invalid request size.')
                 request = json.loads(self.rfile.read(size))
                 response = bridge.call(request['action'], request.get('data'))
@@ -67,7 +105,7 @@ def make_server(bridge, port=0):
             except (ValueError, KeyError, TypeError):
                 self.send_error(400)
 
-    return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    return _DaemonHTTPServer(('127.0.0.1', port), Handler)
 
 
 def main():
@@ -78,6 +116,7 @@ def main():
     bridge = Bridge()
     server = make_server(bridge, args.port)
     url = f'http://127.0.0.1:{server.server_port}'
+    bridge.server_url = url
     if args.browser:
         print(f'Axon: {url}', flush=True)
         webbrowser.open(url)
@@ -114,6 +153,7 @@ def main():
         try:
             webview.start()
         finally:
+            bridge.scope.close()
             server.shutdown()
             server.server_close()
             bridge.close()

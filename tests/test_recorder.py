@@ -427,7 +427,8 @@ class BridgeRecordingIntegrationTests(unittest.TestCase):
             axf = Path(self.temp.name) / 'fw.axf'
             build_elf(axf)
             self.bridge.call('load', {'path': str(axf)})
-            self.bridge.future.result(timeout=5)
+            if self.bridge.future:
+                self.bridge.future.result(timeout=5)
             self.bridge.call('slots', {'paths': ['g_imu.pitch', 'g_imu.roll']})
 
             self.bridge.call('record_start', {'columns': ['g_imu.pitch']})
@@ -457,14 +458,14 @@ class BridgeRecordingIntegrationTests(unittest.TestCase):
             import urllib.request
             with urllib.request.urlopen(f'http://127.0.0.1:{port}/') as resp:
                 html = resp.read().decode('utf-8')
-            for marker in ('id="top-rec-pill"', 'id="favorites-pager"', 'id="record-card"', 'id="record-channel-list"', 'id="record-save"', 'id="record-discard"', 'id="record-save-dialog"'):
+            for marker in ('id="record-top-group"', 'id="record-start"', 'id="record-stop"', 'id="record-save"', 'id="record-discard"', 'id="record-save-dialog"', 'id="record-toggle-all"'):
                 self.assertIn(marker, html)
             token_match = re.search(r'<meta name="api-token" content="([^"]+)"', html)
             self.assertIsNotNone(token_match)
             token = token_match.group(1)
             with urllib.request.urlopen(f'http://127.0.0.1:{port}/app.js') as resp:
                 js = resp.read().decode('utf-8')
-            for action_name in ('record_start', 'record_save', 'record_discard', 'FAVORITES_PAGE_SIZE = 7'):
+            for action_name in ('record_start', 'record_save', 'record_discard', 'toggle-csv'):
                 self.assertIn(action_name, js)
             with urllib.request.urlopen(f'http://127.0.0.1:{port}/style.css') as resp:
                 css = resp.read().decode('utf-8')

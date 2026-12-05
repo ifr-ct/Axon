@@ -14,3 +14,6 @@ app_state.json
 .env
 .env.*
 *.log
+
+.codegraph/
+.projectmem/

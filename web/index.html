@@ -1,79 +1,415 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="api-token" content="__API_TOKEN__">
   <title>Axon</title>
   <link rel="icon" href="/axon.ico" type="image/x-icon">
-  <script>try{const t=localStorage.getItem('axon-theme');document.documentElement.dataset.theme=t==='light'?'light':'dark';}catch{document.documentElement.dataset.theme='dark';}</script>
+  <script>
+    try {
+      const t = localStorage.getItem('axon-theme');
+      document.documentElement.dataset.theme = t === 'light' ? 'light' : 'dark';
+      const w = new URLSearchParams(location.search).get('window');
+      if (w === 'scope') document.documentElement.dataset.windowMode = 'scope';
+    } catch {
+      document.documentElement.dataset.theme = 'dark';
+    }
+  </script>
+  <link rel="stylesheet" href="/vendor/uPlot.min.css">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <aside class="sidebar" aria-label="Main navigation">
-    <div class="brand" title="Axon">
-      <img class="brand-mark" src="/axon.ico" alt="Axon">
-    </div>
-    <div class="nav-items">
-      <button class="nav active" data-view="workspace" title="工作台" aria-label="工作台"><i data-icon="grid"></i></button>
-      <button class="nav" data-view="favorites" title="收藏夹与预设" aria-label="收藏夹与预设"><i data-icon="star"></i></button>
-      <button class="nav" data-view="connections" title="通信连接" aria-label="通信连接"><i data-icon="connect"></i></button>
-      <button class="nav" data-view="settings" title="协议设置" aria-label="协议设置"><i data-icon="settings"></i></button>
-    </div>
-    <button id="reload" class="nav bottom" title="重新加载固件" aria-label="重新加载固件"><i data-icon="reload"></i></button>
-    <div class="sidebar-caption">V1.4.0</div>
-  </aside>
-  <main>
+  <div class="app-shell">
+    <!-- Left Slim Navigation Rail -->
+    <aside class="sidebar" aria-label="Main navigation">
+      <div class="brand" title="Axon">
+        <img class="brand-mark" src="/axon.ico" alt="Axon">
+      </div>
+      <div class="nav-items">
+        <button class="nav active" data-view="workspace" title="遥测工作台" aria-label="遥测工作台"><i data-icon="grid"></i></button>
+        <button class="nav" data-view="connections" title="通信连接" aria-label="通信连接"><i data-icon="connect"></i></button>
+        <button class="nav" data-view="settings" title="协议设置" aria-label="协议设置"><i data-icon="settings"></i></button>
+      </div>
+      <button id="reload" class="nav bottom" title="重新加载固件" aria-label="重新加载固件"><i data-icon="reload"></i></button>
+      <div class="sidebar-caption">V2.0.0</div>
+    </aside>
+
+    <!-- Top Command & Footprint Bar -->
     <header class="topbar">
-      <div class="topbar-intro">
+      <div class="topbar-left">
         <span class="brand-wordmark" aria-label="Axon">
           <svg viewBox="0 0 92 24" aria-hidden="true">
             <circle cx="10.2" cy="13.2" r="6" fill="none" stroke="currentColor" stroke-width="3"/>
             <path d="M16.2 7.2V19.2" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
             <path d="M26 7.4L39.2 19M39.2 7.4L26 19" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
-            <circle cx="32.6" cy="13.2" r="2.5" fill="#22D3EE"/>
+            <circle cx="32.6" cy="13.2" r="2.5" fill="#AF50FF"/>
             <circle cx="55.2" cy="13.2" r="6" fill="none" stroke="currentColor" stroke-width="3"/>
             <circle cx="55.2" cy="13.2" r="2.4" fill="#22D3EE"/>
             <path d="M71 19.2V12.8A6 6 0 0 1 83 12.8V19.2" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
           </svg>
         </span>
-        <button id="open-integration" class="integration-entry" title="生成可嵌入工程的 C99 固件接入库，并查看协议与易错点说明"><i data-icon="file"></i>固件接入库</button>
+
+        <!-- Firmware Selector Capsule + Popover -->
+        <div class="firmware-switcher">
+          <button id="firmware-toggle" class="fw-capsule" aria-haspopup="true" aria-expanded="false" title="点击加载或切换 .axf 固件">
+            <span class="fw-tag">AXF</span>
+            <span id="firmware-name-label">No firmware</span>
+            <span class="chevron">⌄</span>
+          </button>
+          <div id="firmware-menu" class="popover-menu firmware-menu hidden">
+            <div class="popover-head">
+              <span>LOAD FIRMWARE (.AXF / .ELF)</span>
+              <span id="load-state" class="muted tiny">ELF + DWARF · ARM Cortex</span>
+            </div>
+            <div class="path-input" id="dropzone">
+              <input id="firmware-path" placeholder="粘贴 .axf 路径，或点击浏览" aria-label="Firmware path">
+              <button id="browse" type="button" title="浏览文件">浏览</button>
+              <button id="load" type="button" class="load-arrow" aria-label="加载固件">↗</button>
+            </div>
+            <div class="popover-foot">
+              <span id="fingerprint-source" class="muted tiny">等待加载固件</span>
+              <button id="demo" type="button" class="text-btn">加载示例符号 ↗</button>
+            </div>
+          </div>
+        </div>
+
+        <button id="change-alert" class="icon-btn" title="固件文件未变更" aria-label="固件更新状态"><i data-icon="bell"></i><span class="dot hidden"></span></button>
+
+        <!-- Footprint & Frame Metrics Strip (Moved to Topbar) -->
+        <div class="footprint-strip" id="footprint-strip" title="固件构建指纹与帧指标">
+          <div class="fp-item">
+            <span id="frame-status-dot" class="status-dot gray"></span>
+            <span class="fp-label">FP</span>
+            <strong id="fingerprint" class="fp-val violet">0x————————</strong>
+          </div>
+          <div class="fp-item">
+            <span class="fp-label">CH</span>
+            <strong id="metric-channels" class="fp-val">0<small>/12</small></strong>
+          </div>
+          <div class="fp-item">
+            <span class="fp-label">SIZE</span>
+            <strong id="metric-size" class="fp-val">—</strong>
+          </div>
+          <div class="fp-item">
+            <span class="fp-label">CRC16</span>
+            <strong id="metric-crc" class="fp-val">—</strong>
+          </div>
+          <div class="fp-item">
+            <span class="fp-label">RAM</span>
+            <strong id="metric-ram" class="fp-val">—</strong>
+          </div>
+        </div>
       </div>
-      <div class="top-status"><span id="top-rec-pill" class="pill recording-pill hidden"><b class="status-dot rec-blink"></b>REC</span><button id="change-alert" class="icon-btn" title="固件文件未变更" aria-label="固件更新状态"><i data-icon="bell"></i><span class="dot hidden"></span></button><span id="firmware-pill" class="pill"><b class="status-dot gray"></b>No firmware</span><button id="theme-toggle" class="icon-btn" title="切换浅色模式" aria-label="切换浅色模式"><i data-icon="sun"></i></button><div class="workspace-switcher"><button id="workspace-toggle" class="workspace-toggle" aria-haspopup="true" aria-expanded="false"><b id="workspace-save-dot" class="status-dot"></b><span id="workspace-name">默认工作区</span><span class="workspace-chevron">⌄</span></button><div id="workspace-menu" class="workspace-menu hidden"><div class="workspace-menu-heading"><span>WORKSPACE</span><span id="workspace-save-label">已保存</span></div><div id="workspace-location" class="workspace-location"></div><div id="workspace-save-error" class="error-text"></div><button data-workspace-action="new">＋ 新建工作区…</button><button data-workspace-action="open">↗ 打开 .axon…</button><button data-workspace-action="save_as">另存为…</button><button data-workspace-action="save">立即保存</button><button data-workspace-action="reveal">在资源管理器中定位</button><div class="workspace-menu-heading recent-heading">RECENT WORKSPACES</div><div id="recent-workspaces"></div></div></div></div>
+
+      <div class="topbar-right">
+        <!-- Quick Link & VOFA+ Proxy Pill -->
+        <button id="top-link-pill" class="link-pill" title="点击配置串口 / TCP / VOFA+ 代理">
+          <b id="top-link-dot" class="status-dot gray"></b>
+          <span id="top-link-label">Mock</span>
+          <span id="top-proxy-badge" class="proxy-badge hidden">VOFA+</span>
+        </button>
+
+        <!-- Standalone Topbar CSV Recording Controls -->
+        <div id="record-top-group" class="record-top-group">
+          <button id="record-start" type="button" class="rec-top-btn" disabled title="先连接串口/TCP 并配置通道后即可开始记录">
+            <b class="status-dot rec-dot"></b>
+            <span>开始记录</span>
+            <span id="record-top-count" class="rec-count">0/0</span>
+          </button>
+          <button id="record-stop" type="button" class="rec-top-btn is-recording hidden" title="停止录制并选择 CSV 保存路径">
+            <b class="status-dot rec-blink"></b>
+            <span id="record-live-label">REC · 0 帧</span>
+            <span class="rec-stop-tag">停止</span>
+          </button>
+          <button id="record-save" type="button" class="rec-top-btn is-pending hidden" title="选择保存位置导出 CSV">
+            <b class="status-dot amber"></b>
+            <span id="record-pending-label">保存 CSV</span>
+          </button>
+          <button id="record-discard" type="button" class="icon-btn rec-discard-btn hidden" title="放弃临时录制文件" aria-label="放弃录制">×</button>
+        </div>
+
+        <button id="open-integration" class="integration-entry" title="生成可嵌入工程的 C99 固件接入库，并查看协议与易错点说明">
+          <i data-icon="file"></i><span>固件接入库</span>
+        </button>
+
+        <div class="workspace-switcher">
+          <button id="workspace-toggle" class="workspace-toggle" aria-haspopup="true" aria-expanded="false">
+            <b id="workspace-save-dot" class="status-dot"></b>
+            <span id="workspace-name">默认工作区</span>
+            <span class="chevron">⌄</span>
+          </button>
+          <div id="workspace-menu" class="popover-menu workspace-menu hidden">
+            <div class="workspace-menu-heading"><span>WORKSPACE</span><span id="workspace-save-label">已保存</span></div>
+            <div id="workspace-location" class="workspace-location"></div>
+            <div id="workspace-save-error" class="error-text"></div>
+            <button data-workspace-action="new">＋ 新建工作区…</button>
+            <button data-workspace-action="open">↗ 打开 .axon…</button>
+            <button data-workspace-action="save_as">另存为…</button>
+            <button data-workspace-action="save">立即保存</button>
+            <button data-workspace-action="reveal">在资源管理器中定位</button>
+            <div class="workspace-menu-heading recent-heading">RECENT WORKSPACES</div>
+            <div id="recent-workspaces"></div>
+          </div>
+        </div>
+
+        <button id="theme-toggle" class="icon-btn" title="切换浅色模式" aria-label="切换浅色模式"><i data-icon="sun"></i></button>
+      </div>
     </header>
-    <div class="heading"><div><div class="eyebrow">EMBEDDED WORKSPACE</div><h1 id="page-title">Axon telemetry configuration<span> control, with clarity.</span></h1><p>从固件符号到遥测通道，让每个字节清晰可见。</p></div><span class="pill"><b class="status-dot"></b>Local workspace</span></div>
-    <div id="workspace" class="workspace">
-      <section class="left-column">
-        <article class="load-card">
-          <div class="card-top"><span class="icon-tile"><i data-icon="file"></i></span><span class="small-label">01 / FIRMWARE</span></div>
-          <h2>Load firmware<span class="light">.axf</span></h2><p>解析调试符号，构建你的变量工作空间。</p>
-          <div class="path-input" id="dropzone"><input id="firmware-path" placeholder="粘贴 .axf 路径，或点击浏览" aria-label="Firmware path"><button id="browse" title="浏览文件">浏览</button><button id="load" class="load-arrow" aria-label="加载固件">↗</button></div>
-          <div class="load-footer"><span id="load-state">ELF + DWARF · ARM Cortex</span><button id="demo" class="text-btn">加载示例符号 <span>↗</span></button></div>
-        </article>
-        <article class="overview">
-          <div class="card-top"><span class="small-label">FIRMWARE FINGERPRINT</span><span id="frame-status" class="pill"><b class="status-dot gray"></b>Empty</span></div>
-          <div id="fingerprint" class="fingerprint">0x————————</div><div id="fingerprint-source" class="muted tiny">等待加载固件</div>
-          <div class="metrics"><div><span>Channels</span><strong id="metric-channels">0 <small>/ 12</small></strong></div><div><span>Frame size</span><strong id="metric-size">— <small>B</small></strong></div><div><span>CRC16 · MODBUS</span><strong id="metric-crc">—</strong></div><div><span>RAM check</span><strong id="metric-ram">—</strong></div></div>
-          <div class="overview-bottom"><div><div class="small-label">ACTIVE CHANNELS</div><div id="channel-preview" class="preview">Select symbols to get started</div></div><div class="round-buttons"><button id="copy-hex" class="black-circle" title="复制 HEX" aria-label="复制 HEX"><i data-icon="copy"></i></button><button id="copy-c" class="black-circle" title="复制 C 数组" aria-label="复制 C 数组">{ }</button></div></div>
-        </article>
-        <section class="favorites-section"><div class="section-heading"><h2>Favorites <span id="favorites-count">0</span></h2><span class="muted tiny">始终绑定符号路径</span></div><div id="favorites-list"></div><div id="favorites-pager" class="favorites-pager hidden"><button type="button" id="favorites-prev" class="text-btn">上一页</button><span id="favorites-page-info" class="tiny muted">第 1 / 1 页</span><button type="button" id="favorites-next" class="text-btn">下一页</button></div></section>
-        <section class="presets-section"><div class="section-heading"><h2>Channel presets</h2><button id="save-preset" class="text-btn">＋ 保存当前</button></div><div id="presets-list"></div></section>
+
+    <!-- Main 100vh Content Area -->
+    <main class="main-area">
+      <!-- Primary Zero-Scroll Resizable Workbench -->
+      <div id="workspace" class="workbench">
+        <!-- Left Pane: Unified Signal Selector (Presets + All Variables + Favorites) -->
+        <section id="left-pane" class="pane left-pane">
+          <!-- Tier 1: Channel Presets Quick-Rail -->
+          <div class="preset-rail">
+            <span class="rail-label">PRESETS</span>
+            <div id="presets-list" class="preset-chips"></div>
+            <button id="save-preset" type="button" class="preset-add-btn" title="将当前通道组合保存为预设">＋ 存预设</button>
+          </div>
+
+          <!-- Tier 2: Search + All / Favorites Segmented Switcher -->
+          <div class="selector-toolbar">
+            <label class="search">
+              <i data-icon="search"></i>
+              <input id="search" placeholder="Search symbol or 0x address..." aria-label="Search symbols">
+              <kbd>/</kbd>
+            </label>
+            <div class="source-tabs" role="tablist" aria-label="变量源切换">
+              <button type="button" class="source-tab active" data-source-tab="all" role="tab" aria-selected="true">全部 <b id="symbol-count">0</b></button>
+              <button type="button" class="source-tab" data-source-tab="favorites" role="tab" aria-selected="false">★ 收藏 <b id="favorites-count">0</b></button>
+            </div>
+          </div>
+
+          <!-- Tier 3: Full-Height Symbol Tree / Favorites List -->
+          <div id="symbol-tree" class="symbol-tree">
+            <div class="empty-state">
+              <svg class="empty-wave" viewBox="0 0 64 36" aria-hidden="true">
+                <defs>
+                  <linearGradient id="empty-grad" x1="4" y1="26" x2="60" y2="10" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#4D5DA5"/>
+                    <stop offset="50%" stop-color="#AF50FF"/>
+                    <stop offset="100%" stop-color="#22D3EE"/>
+                  </linearGradient>
+                </defs>
+                <path d="M4 20h12l5-10 7 18 7-22 6 14 5-6h14" fill="none" stroke="url(#empty-grad)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+                <circle cx="4" cy="20" r="2.2" fill="#4D5DA5"/>
+                <circle cx="60" cy="14" r="2.2" fill="#22D3EE"/>
+              </svg>
+              <h3>Your firmware, explored.</h3>
+              <p>点击顶栏 <strong>AXF</strong> 加载固件，或先体验示例符号。</p>
+              <button class="button" id="empty-demo" type="button">Explore demo ↗</button>
+            </div>
+          </div>
+          <div id="favorites-list" class="symbol-tree hidden"></div>
+          <div id="parser-notes" class="parser-notes"></div>
+        </section>
+
+        <!-- Vertical Mouse-Resizable Splitter -->
+        <div id="v-splitter" class="splitter splitter-v" role="separator" aria-orientation="vertical" title="拖拽调节左右宽度，双击复位">
+          <span class="splitter-pill"></span>
+        </div>
+
+        <!-- Right Stack: Upper Multi-Tab Scope Stage + Lower Frame Inspector -->
+        <div id="right-stack" class="right-stack">
+          <!-- Right-Top Pane: Multi-Page Synex-Style Oscilloscope + Aux Tabs -->
+          <section id="right-top-pane" class="pane stage-pane">
+            <div class="stage-header">
+              <div id="scope-page-tabs" class="scope-page-tabs" role="tablist" aria-label="示波器多标签页"></div>
+              <div class="stage-right-bar">
+                <button type="button" id="scope-trig-badge" class="mini-tool scope-trig-badge hidden" title="点击重新待机触发 (T)"></button>
+                <button type="button" id="scope-rec-toggle" class="mini-tool scope-rec-btn is-recording" title="停止当前页绘图记录" aria-label="开启或停止当前页绘图记录" aria-pressed="true"></button>
+                <div class="stage-aux-tabs">
+                  <button type="button" class="stage-tab" data-stage-tab="payload" role="tab" aria-selected="false">
+                    <span>帧透视</span>
+                    <span id="byte-count" class="tab-badge">0 B</span>
+                  </button>
+                  <button type="button" class="stage-tab" data-stage-tab="log" role="tab" aria-selected="false">
+                    <span>日志</span>
+                    <span id="log-count" class="tab-badge">0</span>
+                  </button>
+                </div>
+                <button type="button" id="scope-sidebar-toggle" class="mini-tool is-active" title="折叠 / 展开右侧图例与实时值栏">数值栏</button>
+                <button type="button" id="scope-popout" class="mini-tool popout" title="在独立窗口中全画幅打开示波器">↗ 独立窗口</button>
+              </div>
+            </div>
+
+            <!-- Stage Panel 1: Edge-to-Edge Real-Time Oscilloscope + Collapsible Right Readout Sidebar -->
+            <div id="stage-panel-scope" class="stage-body scope-body">
+              <div class="scope-stage-split">
+                <div class="scope-plot-wrap">
+                  <div id="scope-plot" class="scope-plot-grid"></div>
+                  <div id="scope-empty" class="scope-empty">
+                    <span>在下方 <strong>Frame Inspector</strong> 点击通道右侧 <strong>● 波形</strong> 按钮即可加入当前示波页 · 右键画布打开绘图设置</span>
+                  </div>
+                  <div id="scope-popout-mask" class="scope-empty hidden">
+                    <span>实时示波器已在独立窗口运行 · <button type="button" id="scope-focus-win" class="text-btn">聚焦独立窗口</button></span>
+                  </div>
+                </div>
+                <aside id="scope-value-sidebar" class="scope-value-sidebar" aria-label="实时数值与图例">
+                  <div class="sv-head"><span>LIVE VALUES</span><span class="muted tiny">只读</span></div>
+                  <div id="scope-value-list" class="sv-list"></div>
+                </aside>
+              </div>
+            </div>
+
+            <!-- Stage Panel 2: Full Binary Payload Inspector -->
+            <div id="stage-panel-payload" class="stage-body payload-body hidden">
+              <div class="payload-full-bar">
+                <div class="legend">
+                  <span><b class="legend-dot header-color"></b>Header / Cmd</span>
+                  <span><b class="legend-dot fingerprint-color"></b>Fingerprint</span>
+                  <span><b class="legend-dot slot-color"></b>Channels</span>
+                  <span><b class="legend-dot crc-color"></b>CRC16</span>
+                </div>
+                <div class="payload-full-actions">
+                  <button type="button" id="copy-hex" class="mini-tool">复制 HEX</button>
+                  <button type="button" id="copy-c" class="mini-tool">复制 C 数组</button>
+                  <button type="button" id="copy-output" class="mini-tool popout">复制当前格式</button>
+                </div>
+              </div>
+              <div id="frame-error" class="error-text"></div>
+              <div id="payload-full" class="payload-full">等待选择通道…</div>
+            </div>
+
+            <!-- Stage Panel 3: Send Log -->
+            <div id="stage-panel-log" class="stage-body log-body hidden">
+              <pre id="log-output" class="log-pre">尚无发送记录。</pre>
+            </div>
+          </section>
+
+          <!-- Horizontal Mouse-Resizable Splitter -->
+          <div id="h-splitter" class="splitter splitter-h" role="separator" aria-orientation="horizontal" title="拖拽调节上下高度，双击复位">
+            <span class="splitter-pill"></span>
+          </div>
+
+          <!-- Right-Bottom Pane: Frame Inspector + Inline Scope & CSV Toggles + Sticky Send Dock -->
+          <section id="right-bottom-pane" class="pane inspector-pane">
+            <div class="inspector-head">
+              <div class="inspector-title">
+                <h2>Frame Inspector</h2>
+                <span class="live-label">LIVE</span>
+                <span class="muted tiny">右侧一键勾选当前页波形与 CSV 记录</span>
+              </div>
+              <div class="inspector-tools">
+                <button type="button" id="scope-toggle-all" class="scope-summary-btn" title="点击切换当前示波页全部通道">● Page 1 波形 0 / 0</button>
+                <button type="button" id="record-toggle-all" class="csv-summary-btn" title="点击切换全部通道 CSV 监视状态">● CSV 监视 0 / 0</button>
+                <button type="button" id="clear-slots" class="text-btn muted">清空</button>
+              </div>
+            </div>
+
+            <div id="slots-list" class="slots-list"></div>
+
+            <div class="send-dock">
+              <div id="payload" class="payload-inline" title="点击右上「帧字节透视」查看完整字节">等待选择通道…</div>
+              <div class="format-switch" aria-label="输出格式">
+                <button type="button" data-format="hex" class="selected">HEX</button>
+                <button type="button" data-format="c_array">C</button>
+                <button type="button" data-format="python">Py</button>
+              </div>
+              <span id="transport-status" class="tiny muted dock-status">Mock connected</span>
+              <button id="send" type="button" class="button send-primary"><span id="send-label">模拟发送</span> <span>↗</span></button>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Connections View -->
+      <section id="connections-view" class="alternate hidden">
+        <div class="alt-head">
+          <div>
+            <div class="eyebrow">TRANSPORT LAYER</div>
+            <h2>Connection settings</h2>
+            <p class="muted">串口或 TCP Client 作为唯一上游；Local proxy 把上游收到的原始下行字节转发给 VOFA+，同时旁路送入示波器与 CSV 录制。</p>
+          </div>
+          <button type="button" class="text-btn" data-view="workspace">← 返回工作台</button>
+        </div>
+        <div class="connection-grid">
+          <article data-card="serial" data-state="idle">
+            <h3>Serial port</h3>
+            <span id="serial-state" class="pill"><b class="status-dot gray"></b>Serial not selected</span>
+            <label>Port<input id="serial-port" list="serial-ports" placeholder="COM3" autocomplete="off"></label>
+            <datalist id="serial-ports"></datalist>
+            <label>Detected ports<select id="serial-port-select"><option value="">选择检测到的端口…</option></select></label>
+            <p id="serial-ports-status" class="tiny muted">点击“刷新端口”枚举本机 COM 口。</p>
+            <label>Baud rate<input id="serial-baud" type="number" min="1" max="10000000" step="1" value="115200"></label>
+            <label>Data bits<select id="serial-data-bits"><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8" selected>8</option></select></label>
+            <div class="connection-actions">
+              <button id="serial-connect" class="button">连接串口</button>
+              <button id="serial-disconnect" class="text-btn">断开</button>
+              <button id="serial-refresh" class="text-btn muted">刷新端口</button>
+            </div>
+            <p id="serial-error" class="error-text"></p>
+            <p class="tiny muted">连接后自动启动 Local proxy，使用 Local proxy 卡片的监听设置。</p>
+          </article>
+          <article data-card="tcp" data-state="idle">
+            <h3>TCP Client <span class="tiny muted">唯一上游</span></h3>
+            <span id="tcp-state" class="pill"><b class="status-dot gray"></b>TCP not selected</span>
+            <label>Vehicle host<input id="tcp-host" placeholder="例如 192.168.4.1" autocomplete="off"></label>
+            <label>Vehicle port<input id="tcp-port" type="number" min="1" max="65535" value="9000"></label>
+            <div class="connection-actions">
+              <button id="tcp-connect" class="button">连接 TCP</button>
+              <button id="tcp-disconnect" class="text-btn">断开</button>
+            </div>
+            <p id="tcp-error" class="error-text"></p>
+          </article>
+          <article data-card="proxy" data-state="idle">
+            <h3>Local proxy <span class="tiny muted">VOFA+</span></h3>
+            <span id="proxy-state" class="pill"><b class="status-dot gray"></b>Proxy stopped</span>
+            <label>Listen host<input id="proxy-host" value="127.0.0.1" autocomplete="off"></label>
+            <label>Listen port<input id="proxy-port" type="number" min="1" max="65535" value="9000"></label>
+            <div class="connection-actions">
+              <button id="proxy-start" class="button">启动代理</button>
+              <button id="proxy-stop" class="text-btn">停止</button>
+            </div>
+            <p id="proxy-error" class="error-text"></p>
+            <p class="tiny muted">VOFA+ 连接上方监听地址与端口；只转发下游原始字节，不回传。建议监听地址保持 127.0.0.1。</p>
+          </article>
+        </div>
+        <div class="connection-actions"><button id="use-mock" class="text-btn muted">切换到模拟发送</button></div>
+        <p class="tiny muted">TCP Client 只建立一条上游连接；Local proxy 可接受多个本机 VOFA+ 客户端。UDP 转发尚未实现。</p>
       </section>
-      <section class="right-column">
-        <div class="panel-caption"><span><b class="status-dot"></b> SYMBOL EXPLORER</span><span id="symbol-count">0 symbols</span></div>
-        <article class="tree-card"><div class="section-heading tree-heading"><div><h2>Firmware variables <span class="chip">RAM</span></h2><p class="muted tiny">展开结构体 · 收藏变量 · 配置通道</p></div><label class="search tree-search"><i data-icon="search"></i><input id="search" placeholder="Search symbol or 0x address..." aria-label="Search symbols"><kbd>/</kbd></label></div><div id="symbol-tree" class="symbol-tree"><div class="empty-state"><svg class="empty-wave" viewBox="0 0 64 36" aria-hidden="true"><defs><linearGradient id="empty-grad" x1="4" y1="26" x2="60" y2="10" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3B82F6"/><stop offset="50%" stop-color="#22D3EE"/><stop offset="100%" stop-color="#9D6BFF"/></linearGradient></defs><path d="M4 20h12l5-10 7 18 7-22 6 14 5-6h14" fill="none" stroke="url(#empty-grad)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="20" r="2.2" fill="#3B82F6"/><circle cx="60" cy="14" r="2.2" fill="#9D6BFF"/></svg><h3>Your firmware, explored.</h3><p>加载 .axf 文件或示例符号，<br>开始构建遥测通道。</p><button class="button" id="empty-demo">Explore demo ↗</button></div></div><div id="parser-notes" class="parser-notes"></div></article>
-        <article class="frame-card"><div class="section-heading"><div><h2>Frame inspector <span class="live-label">LIVE</span></h2><p class="muted tiny">拖拽排序，或使用方向按钮调整通道</p></div><button id="clear-slots" class="text-btn muted">清空</button></div><div id="slots-list" class="slots-list"></div><div class="frame-label"><span class="small-label">BINARY PAYLOAD <span id="byte-count"></span></span><button id="copy-output" class="text-btn">复制 <i data-icon="copy"></i></button></div><div id="frame-error" class="error-text"></div><div id="payload" class="payload">等待选择通道…</div><div class="legend"><span><b class="legend-dot header-color"></b>Header / Cmd</span><span><b class="legend-dot fingerprint-color"></b>Fingerprint</span><span><b class="legend-dot slot-color"></b>Channels</span><span><b class="legend-dot crc-color"></b>CRC16</span></div><div class="send-row"><span id="transport-status" class="tiny muted">Mock connected</span><button id="send" class="button"><span id="send-label">模拟发送</span> <span>↗</span></button></div><details id="send-log"><summary>发送日志 <span id="log-count">0</span></summary><pre id="log-output">尚无发送记录。</pre></details></article>
-        <article id="record-card" class="record-card"><div class="section-heading"><div><h2>CSV 记录 <span class="chip">JustFloat</span></h2><p class="muted tiny">先缓存录制后选择保存位置，VOFA+ 代理不受影响</p></div><span id="record-state" class="pill"><b class="status-dot gray"></b>未录制</span></div><div class="record-picker"><div class="record-picker-head"><span id="record-selected-count" class="tiny muted">录制通道 (0/0)</span><div class="record-picker-tools"><button type="button" id="record-select-all" class="text-btn">全选</button><button type="button" id="record-select-none" class="text-btn">全不选</button></div></div><div id="record-channel-list" class="record-channel-list"><div class="empty">加入监视通道后，可在此勾选要写入 CSV 的通道。</div></div></div><div class="record-actions"><button type="button" id="record-start" class="button" disabled>开始录制</button><button type="button" id="record-stop" class="text-btn" disabled>停止录制</button><button type="button" id="record-save" class="text-btn" disabled>选择保存位置</button><button type="button" id="record-discard" class="text-btn" disabled>放弃</button></div><p id="record-hint" class="tiny muted">连接串口或 TCP 并配置有效通道后，勾选通道即可直接开始录制。</p></article>
-        <div class="format-switch" aria-label="输出格式"><button data-format="hex" class="selected">HEX</button><button data-format="c_array">C-Array</button><button data-format="python">Python Bytes</button></div>
+
+      <!-- Settings View -->
+      <section id="settings-view" class="alternate hidden">
+        <div class="alt-head">
+          <div>
+            <div class="eyebrow">PROTOCOL CONFIGURATION</div>
+            <h2>Make the bytes yours.</h2>
+          </div>
+          <button type="button" class="text-btn" data-view="workspace">← 返回工作台</button>
+        </div>
+        <form id="settings-form">
+          <div class="settings-grid">
+            <label>Frame header · 2 bytes<input id="setting-header" required placeholder="AA55"></label>
+            <label>Maximum channels · 1–255<input id="setting-max" type="number" min="1" max="255" required></label>
+            <label>Checksum<input value="CRC-16/MODBUS · little-endian" disabled></label>
+            <label class="full">合法 RAM 地址段 · 起始包含 / 结束不包含<textarea id="setting-ram" rows="5" required></textarea><small>每行一组，例如 0x20000000-0x20020000。检查包含变量完整字节宽度。</small></label>
+            <label class="full">CSV 文件存放路径（可选）
+              <div class="input-with-btn">
+                <input id="setting-csv-dir" placeholder="例如 D:\Data\AxonCSV（留空则在导出时弹出另存为窗口）">
+                <button type="button" id="pick-csv-dir" class="secondary">浏览目录</button>
+              </div>
+              <small>配置后，示波器右键「保存当前图曲线 (.csv)」会直接写入此目录，顶部 CSV 录制保存也会默认打开该目录。</small>
+            </label>
+          </div>
+          <button class="button" type="submit">保存协议配置 ↗</button>
+        </form>
       </section>
-    </div>
-    <section id="connections-view" class="alternate hidden"><div class="eyebrow">TRANSPORT LAYER</div><h2>Connection settings</h2><p class="muted">串口或 TCP Client 作为唯一上游；Local proxy 把上游收到的原始下行字节转发给 VOFA+。发送使用当前连接的传输器。</p><div class="connection-grid"><article data-card="serial" data-state="idle"><i data-icon="connect"></i><h3>Serial port</h3><span id="serial-state" class="pill"><b class="status-dot gray"></b>Serial not selected</span><label>Port<input id="serial-port" list="serial-ports" placeholder="COM3" autocomplete="off"></label><datalist id="serial-ports"></datalist><label>Detected ports<select id="serial-port-select"><option value="">选择检测到的端口…</option></select></label><p id="serial-ports-status" class="tiny muted">点击“刷新端口”枚举本机 COM 口。</p><label>Baud rate<input id="serial-baud" type="number" min="1" max="10000000" step="1" value="115200"></label><label>Data bits<select id="serial-data-bits"><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8" selected>8</option></select></label><div class="connection-actions"><button id="serial-connect" class="button">连接串口</button><button id="serial-disconnect" class="text-btn">断开</button><button id="serial-refresh" class="text-btn muted">刷新端口</button></div><p id="serial-error" class="error-text"></p><p class="tiny muted">连接后自动启动 Local proxy，使用 Local proxy 卡片的监听设置。</p></article><article data-card="tcp" data-state="idle"><h3>TCP Client <span class="tiny muted">唯一上游</span></h3><span id="tcp-state" class="pill"><b class="status-dot gray"></b>TCP not selected</span><label>Vehicle host<input id="tcp-host" placeholder="例如 192.168.4.1" autocomplete="off"></label><label>Vehicle port<input id="tcp-port" type="number" min="1" max="65535" value="9000"></label><div class="connection-actions"><button id="tcp-connect" class="button">连接 TCP</button><button id="tcp-disconnect" class="text-btn">断开</button></div><p id="tcp-error" class="error-text"></p></article><article data-card="proxy" data-state="idle"><h3>Local proxy <span class="tiny muted">VOFA+</span></h3><span id="proxy-state" class="pill"><b class="status-dot gray"></b>Proxy stopped</span><label>Listen host<input id="proxy-host" value="127.0.0.1" autocomplete="off"></label><label>Listen port<input id="proxy-port" type="number" min="1" max="65535" value="9000"></label><div class="connection-actions"><button id="proxy-start" class="button">启动代理</button><button id="proxy-stop" class="text-btn">停止</button></div><p id="proxy-error" class="error-text"></p><p class="tiny muted">VOFA+ 连接上方监听地址与端口；只转发下游原始字节，不回传。建议监听地址保持 127.0.0.1。</p></article></div><div class="connection-actions"><button id="use-mock" class="text-btn muted">切换到模拟发送</button></div><p class="tiny muted">TCP Client 只建立一条上游连接；Local proxy 可接受多个本机 VOFA+ 客户端。UDP 转发尚未实现。串口/TCP 写入成功只表示字节离开主机，不代表固件已接收或生效。</p></section>
-    <section id="settings-view" class="alternate hidden"><div class="eyebrow">PROTOCOL CONFIGURATION</div><h2>Make the bytes yours.</h2><form id="settings-form"><div class="settings-grid"><label>Frame header · 2 bytes<input id="setting-header" required placeholder="AA55"></label><label>Maximum channels · 1–255<input id="setting-max" type="number" min="1" max="255" required></label><label>Checksum<input value="CRC-16/MODBUS · little-endian" disabled></label><label class="full">合法 RAM 地址段 · 起始包含 / 结束不包含<textarea id="setting-ram" rows="5" required></textarea><small>每行一组，例如 0x20000000-0x20020000。检查包含变量完整字节宽度。</small></label></div><button class="button" type="submit">保存协议配置 ↗</button></form></section>
-    <footer><span>AXON <b> / </b> EMBEDDED TOOLS</span><span>Little-endian. Locally yours.</span></footer>
-  </main>
+    </main>
+  </div>
+
+  <div id="scope-context-menu" class="scope-context-menu hidden" role="menu"></div>
   <div id="toast" role="status" class="toast hidden"></div>
+
+  <!-- Dialogs -->
   <dialog id="preset-dialog"><form id="preset-form"><h2>Save channel preset</h2><p class="muted">仅保存路径，下次加载固件时重新匹配地址。</p><input id="preset-name" placeholder="e.g. Chassis tuning" required maxlength="80"><div class="dialog-actions"><button id="cancel-preset" type="button" class="text-btn">取消</button><button class="button">保存</button></div></form></dialog>
+
   <dialog id="workspace-dialog"><form id="workspace-form"><h2 id="workspace-dialog-title">打开工作区</h2><label id="workspace-name-label">工作区名称<input id="new-workspace-name" maxlength="120" placeholder="例如：WheelLeg 调试"></label><label>工作区文件路径<input id="workspace-file-path" required placeholder="D:\Projects\WheelLeg\debug.axon"></label><p class="muted tiny">工作区使用 UTF-8 JSON；优先保存为 .axon，旧版 .tmws 可打开。</p><div class="dialog-actions"><button id="cancel-workspace" type="button" class="text-btn">取消</button><button class="button" type="submit">确定</button></div></form></dialog>
+
   <dialog id="reparse-dialog" class="update-dialog"><div class="update-dialog-head"><span class="update-icon"><i data-icon="reload"></i></span><div><div class="eyebrow">FIRMWARE UPDATE</div><h2>固件文件已更新</h2></div></div><p class="muted">检测到当前 <code>.axf</code> 的修改时间或大小已变化。请先确认该构建已经烧录到目标板，再更新；未烧录就更新可能导致地址和 fingerprint 与设备不一致。</p><div class="update-meta"><div><span>当前文件</span><strong id="reparse-file">—</strong></div><div><span>已解析 fingerprint</span><strong id="reparse-fingerprint">—</strong></div></div><p class="update-warning">选择“忽略本次更新”后，只有检测到新的文件变化才会再次弹出提示。</p><div class="dialog-actions"><button id="ignore-reparse" type="button" class="text-btn">忽略本次更新</button><button id="confirm-reparse" class="button">已烧录，更新</button></div></dialog>
+
   <dialog id="integration-dialog" aria-labelledby="integration-title">
     <div class="integration-heading">
       <div>
@@ -146,6 +482,7 @@
       <div id="sdk-guide-content" class="sdk-guide-grid"></div>
     </section>
   </dialog>
+
   <dialog id="sdk-dir-dialog">
     <form id="sdk-dir-form">
       <h2>导出固件接入库到文件夹</h2>
@@ -157,6 +494,7 @@
       </div>
     </form>
   </dialog>
+
   <dialog id="record-save-dialog" class="update-dialog record-dialog">
     <form id="record-save-form">
       <div class="update-dialog-head">
@@ -174,6 +512,9 @@
       </div>
     </form>
   </dialog>
+
+  <script src="/vendor/uPlot.iife.min.js"></script>
+  <script src="/scope.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

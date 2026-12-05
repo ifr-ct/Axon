@@ -438,7 +438,7 @@ class BridgeTCPTests(unittest.TestCase):
         self.bridge.watch_interval = 0.05
         self.bridge.watch_settle = 0.02
         self.bridge.call('load', {'path': str(axf)})
-        self.bridge.future.result(timeout=5)
+        self.assertTrue(wait_for(lambda: not self.bridge.call('state')['loading']))
         loaded = self.bridge.call('state')
         self.assertFalse(loaded['stale_firmware'])
         self.bridge.call('slots', {'paths': ['g_imu.pitch']})

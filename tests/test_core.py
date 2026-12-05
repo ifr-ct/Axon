@@ -129,7 +129,8 @@ class ParserTests(unittest.TestCase):
                 bridge.watch_interval = 0.05
                 bridge.watch_settle = 0.02
                 bridge.call('load', {'path':str(path)})
-                bridge.future.result(timeout=5)
+                if bridge.future:
+                    bridge.future.result(timeout=5)
                 self.assertFalse(bridge.call('state')['loading'])
                 path.write_bytes(path.read_bytes() + b'new build')
                 deadline = time.time() + 3

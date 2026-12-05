@@ -23,6 +23,7 @@ exe = EXE(
     [],
     name='Axon',
     icon=str(root / 'web' / 'axon.ico'),
+    version=str(root / 'version_info.txt'),
     debug=False,
     strip=False,
     upx=False,

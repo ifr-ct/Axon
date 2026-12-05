@@ -64,6 +64,8 @@ def validate_workspace(data: dict) -> dict:
         raise ValueError('Invalid optional half-open writable RAM ranges.')
     if not isinstance(data.get('transport'), dict):
         raise ValueError('Workspace transport must be an object.')
+    if 'csv_dir' in data and not isinstance(data['csv_dir'], str):
+        raise ValueError('Workspace csv_dir must be a string.')
     return data
 
 

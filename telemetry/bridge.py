@@ -11,6 +11,7 @@ from .parser import demo, parse_firmware
 from .onboarding import generate_prompt
 from .protocol import ChannelSlot, RAM_RANGES, in_ram
 from .recorder import CsvRecorder
+from .scope import ScopeHub
 from .sdk_generator import (
     PRESERVE_EXISTING_FILES,
     build_sdk_zip,
@@ -46,12 +47,15 @@ class Bridge:
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.manager = TransportManager()
         self.recorder = CsvRecorder(staging_dir=self.storage.directory / 'recordings')
-        self.manager.set_stream_observers(on_data=self.recorder.feed, on_disconnect=self._on_transport_disconnect)
+        self.scope = ScopeHub()
+        self.manager.set_stream_observers(on_data=self._on_transport_data, on_disconnect=self._on_transport_disconnect)
         self.serial_config = SerialConfig()
         self.tcp_config = TCPClientConfig()
         self.proxy_config = ProxyConfig()
         self.writable_ram_ranges = []
         self.window = None
+        self.scope_window = None
+        self.server_url = None
         self.workspace_path = self.storage.path
         self.workspace_name = '默认工作区'
         self.transport_config = {}
@@ -89,9 +93,10 @@ class Bridge:
         header = bytes.fromhex(value['header'])
         maximum = int(value['max_channels'])
         ranges = [[int(a), int(b)] for a, b in value['ranges']]
+        csv_dir = str(value.get('csv_dir') or '').strip()
         if len(header) != 2 or not 1 <= maximum <= 255 or not ranges or any(not 0 <= a < b <= 0x100000000 for a, b in ranges):
             raise ValueError('Use a two-byte header, 1–255 channels, and valid half-open RAM ranges.')
-        return dict(header=header.hex().upper(), max_channels=maximum, ranges=ranges, crc='CRC-16/MODBUS')
+        return dict(header=header.hex().upper(), max_channels=maximum, ranges=ranges, crc='CRC-16/MODBUS', csv_dir=csv_dir)
 
     def persist(self):
         self.dirty = True
@@ -120,7 +125,8 @@ class Bridge:
                     protocol={k: self.settings[k] for k in ('header', 'max_channels', 'crc')},
                     favorites=list(self.saved['favorites']),
                     presets={k: list(v) for k, v in self.saved['presets'].items()},
-                    active_slots=list(self.slots), transport=self.transport_config)
+                    active_slots=list(self.slots), transport=self.transport_config,
+                    csv_dir=self.settings.get('csv_dir', ''))
 
     def _remember_workspace(self):
         if self.workspace_path:
@@ -172,11 +178,23 @@ class Bridge:
             if thread and thread.is_alive() and thread is not threading.current_thread():
                 thread.join(timeout=2)
             self.recorder.stop('退出 Axon', wait=True)
+            self.scope.close()
+            if self.scope_window is not None:
+                try:
+                    self.scope_window.destroy()
+                except Exception:
+                    pass
+                self.scope_window = None
             self.manager.disconnect()
             self.pool.shutdown(wait=False, cancel_futures=True)
 
+    def _on_transport_data(self, payload):
+        self.recorder.feed(payload)
+        self.scope.feed(payload)
+
     def _on_transport_disconnect(self, reason):
         self.recorder.notify_disconnect(f'设备连接已断开（{reason}）')
+        self.scope.set_connected(False)
 
     def _start_parse(self, path, is_reload=False):
         try:
@@ -254,7 +272,11 @@ class Bridge:
         self.workspace_generation += 1
         self.workspace_path = Path(path).resolve() if path else None
         self.workspace_name = document['name']
-        self.settings = self.validate_settings({**document['protocol'], 'ranges': document['mcu_ram_ranges']})
+        self.settings = self.validate_settings({
+            **document['protocol'],
+            'ranges': document['mcu_ram_ranges'],
+            'csv_dir': document.get('csv_dir', ''),
+        })
         self.saved = dict(favorites=list(document['favorites']), presets={k: list(v) for k, v in document['presets'].items()})
         self.slots = list(document['active_slots'])
         self.writable_ram_ranges = [[int(a), int(b)] for a, b in document.get('writable_ram_ranges', [])]
@@ -263,7 +285,11 @@ class Bridge:
         self.tcp_config = TCPClientConfig()
         self.proxy_config = ProxyConfig()
         self.recorder.stop('已切换工作区', wait=True)
+        self.scope.stop_demo()
         self.manager.reset()
+        self.scope.configure([])
+        self.scope.clear()
+        self.scope.set_connected(False)
         self.firmware, self.path, self.stamp = None, None, None
         self.loading_path = None
         self.firmware_revision += 1
@@ -422,6 +448,7 @@ class Bridge:
                     stale_firmware=self.stale_firmware, error=self.error,
                     frame=frame, frame_error=frame_error, transport=transport, logs=list(self.manager.log),
                     recording=self.recorder.state(),
+                    scope={**self.scope.state(), 'window_open': bool(self.scope_window)},
                     workspace=dict(name=self.workspace_name, path=str(self.workspace_path) if self.workspace_path else None,
                                    generation=self.workspace_generation, firmware_path=self.path,
                                    loading_firmware_path=self.loading_path if self.future else None,
@@ -491,15 +518,28 @@ class Bridge:
             except Exception as error:
                 return {'request_error': str(error)}
 
-    def _record_dialog(self):
+    def _record_dialog(self, default_name=None):
         if not self.window:
             raise ValueError('浏览器模式下请输入本地 .csv 保存路径。')
         import webview
+        csv_dir = self.settings.get('csv_dir', '')
+        directory = csv_dir if csv_dir and Path(csv_dir).is_dir() else ''
         result = self.window.create_file_dialog(
             webview.FileDialog.SAVE,
+            directory=directory,
             file_types=('CSV files (*.csv)',),
-            save_filename=f'axon_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv',
+            save_filename=default_name or f'axon_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv',
         )
+        if isinstance(result, (tuple, list)):
+            return result[0] if result else None
+        return result
+
+    def _folder_dialog(self, initial_dir=''):
+        if not self.window:
+            raise ValueError('浏览器模式下请直接输入本地文件夹路径。')
+        import webview
+        directory = initial_dir if initial_dir and Path(initial_dir).is_dir() else ''
+        result = self.window.create_file_dialog(webview.FileDialog.FOLDER, directory=directory)
         if isinstance(result, (tuple, list)):
             return result[0] if result else None
         return result
@@ -551,6 +591,86 @@ class Bridge:
         self.recorder.start(selected_columns, stream_columns=list(self.slots))
         return None
 
+    def _scope_action(self, action, data):
+        if action == 'scope_clear':
+            self.scope.clear()
+            return None
+        if action == 'scope_demo_start':
+            if self.manager.kind != 'mock':
+                raise ValueError('请先切换到模拟链路后再启动演示波形。')
+            if not self.slots:
+                raise ValueError('请先添加至少 1 个通道后再启动演示波形。')
+            self.scope.configure(self.slots, clear_on_change=True)
+            self.scope.start_demo(hz=float(data.get('hz', 100.0)))
+            return None
+        if action == 'scope_demo_stop':
+            self.scope.stop_demo()
+            return None
+        if action == 'scope_open_window':
+            if self.window and self.server_url:
+                if self.scope_window is not None:
+                    try:
+                        self.scope_window.restore()
+                    except Exception:
+                        pass
+                    return {**self.snapshot(), 'native_window': True}
+                import webview
+                win = webview.create_window(
+                    'Axon Scope',
+                    f'{self.server_url}/?window=scope',
+                    width=1280,
+                    height=760,
+                    min_size=(760, 480),
+                )
+                def _on_scope_closed():
+                    with self.lock:
+                        if self.scope_window is win:
+                            self.scope_window = None
+                win.events.closed += _on_scope_closed
+                self.scope_window = win
+                return {**self.snapshot(), 'native_window': True}
+            return {**self.snapshot(), 'native_window': False, 'scope_url': '/?window=scope'}
+        if action == 'scope_close_window':
+            if self.scope_window is not None:
+                win, self.scope_window = self.scope_window, None
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+            return None
+        if action == 'scope_pick_csv_dir':
+            chosen = self._folder_dialog(self.settings.get('csv_dir', ''))
+            if not chosen:
+                return {'cancelled': True}
+            return {'path': str(chosen)}
+        if action == 'scope_export_csv':
+            raw_name = Path(str(data.get('filename') or f'axon_scope_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv')).name
+            if not raw_name.lower().endswith('.csv'):
+                raw_name += '.csv'
+            content = str(data.get('content') or '')
+            csv_dir = self.settings.get('csv_dir', '').strip()
+            if csv_dir:
+                folder = Path(csv_dir).expanduser()
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / raw_name
+                stem, suffix = target.stem, target.suffix
+                idx = 1
+                while target.exists():
+                    target = folder / f'{stem}_{idx}{suffix}'
+                    idx += 1
+            elif self.window:
+                chosen = self._record_dialog(default_name=raw_name)
+                if not chosen:
+                    return {'cancelled': True}
+                target = Path(chosen)
+                if target.suffix.lower() != '.csv':
+                    target = target.with_suffix('.csv')
+            else:
+                return {'fallback_download': True}
+            target.write_text(content, encoding='utf-8')
+            return {'saved_path': str(target)}
+        raise ValueError('Unknown scope action.')
+
     def _action(self, action, data):
         if action.startswith('workspace_'):
             return self._workspace_action(action, data)
@@ -558,6 +678,8 @@ class Bridge:
             return self._sdk_action(action, data)
         if action.startswith('record_'):
             return self._record_action(action, data)
+        if action.startswith('scope_'):
+            return self._scope_action(action, data)
         if action == 'state':
             return
         if action == 'demo':
@@ -571,6 +693,8 @@ class Bridge:
             self.ignored_active = False
             self.ignored_stamp = None
             self.slots = ['g_imu.pitch_rad', 'g_imu.roll_rad', 'g_motor.target_rpm', 'g_system.state']
+            if self.manager.kind == 'mock':
+                self.scope.configure(self.slots)
             self.error = ''
             self.persist()
         elif action in ('load', 'reload', 'browse'):
@@ -624,6 +748,8 @@ class Bridge:
             if len(paths) > self.settings['max_channels']:
                 raise ValueError('Maximum channel count reached.')
             self.slots = paths
+            if self.manager.kind == 'mock':
+                self.scope.configure(self.slots)
             self.persist()
         elif action == 'save_preset':
             name = data['name'].strip()
@@ -633,6 +759,8 @@ class Bridge:
             self.persist()
         elif action == 'load_preset':
             self.slots = list(self.saved['presets'][data['name']])
+            if self.manager.kind == 'mock':
+                self.scope.configure(self.slots)
             self.persist()
         elif action == 'delete_preset':
             self.saved['presets'].pop(data['name'], None)
@@ -651,6 +779,8 @@ class Bridge:
                 config = SerialConfig.from_dict(data.get('config'))
                 proxy_config = ProxyConfig.from_dict(data['proxy']) if data.get('proxy') is not None else None
                 self.recorder.stop('已切换通信链路', wait=True)
+                self.scope.stop_demo()
+                self.scope.configure([])
                 self.manager.connect('serial', config, proxy_config)
                 self.serial_config = config
                 self.transport_config = {**self.transport_config, 'serial': config.to_dict()}
@@ -662,6 +792,8 @@ class Bridge:
                 config = TCPClientConfig.from_dict(data.get('config'))
                 proxy_config = ProxyConfig.from_dict(data['proxy']) if data.get('proxy') is not None else self.proxy_config
                 self.recorder.stop('已切换通信链路', wait=True)
+                self.scope.stop_demo()
+                self.scope.configure([])
                 self.manager.connect('tcp', config, proxy_config)
                 self.tcp_config = config
                 self.proxy_config = proxy_config
@@ -702,6 +834,7 @@ class Bridge:
                     raise ValueError('Firmware file changed; confirm or ignore the update before sending.')
                 if not self.manager.send(slots, fingerprint, **options):
                     raise ValueError(self.manager.error or 'Transport is disconnected.')
+                self.scope.configure(self.slots)
             else:
                 self.manager.generate(slots, fingerprint, **options)
         else:
