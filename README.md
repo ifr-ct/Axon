@@ -4,7 +4,7 @@
 
 **面向 ARM 固件的桌面遥测变量配置与波形分析工具。** 从 `.axf` / ELF 读取变量名称、类型和地址，选择监视通道，通过串口或 TCP 下发配置，再查看 JustFloat 实时曲线、测量波形或保存 CSV。
 
-当前版本为 **v2.0.0**。本次大版本更新带来新版工作台、多页分栏示波器、光标与统计、边沿触发，以及配图使用教程。Windows 发布包见 [Releases](https://github.com/ifr-ct/Axon/releases)。
+当前版本为 **v2.0.1**。在 v2.0.0 工作台、多页分栏示波器、光标统计与边沿触发基础上，新增实时 FFT 频谱分析（支持 Kaiser 自适应/手动 $\beta$ 窗）与 XY 相图模式。Windows 发布包见 [Releases](https://github.com/ifr-ct/Axon/releases)。
 
 ![Axon 工作台：左侧变量树、右上示波器与实时数值、右下通道编排](docs/images/01-workbench.jpg)
 

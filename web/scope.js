@@ -30,6 +30,8 @@
     scroll: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     cursor: '<circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',
     trigger: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/>',
+    fft: '<path d="M3 19h18M6 19v-5m4 5V7m4 12v-9m4 9v-3"/>',
+    xy: '<path d="M4 20V4m0 16h16"/><circle cx="12" cy="11" r="5"/>',
     plotmode: '<path d="M3 17l5-6 4 3 6-8"/><circle cx="8" cy="11" r="1.5"/><circle cx="12" cy="14" r="1.5"/><circle cx="18" cy="6" r="1.5"/>',
     stats: '<path d="M4 20V10m5 10V4m5 16v-8m5 8v-5"/>',
     save: '<path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/>',
@@ -115,6 +117,185 @@
     return trigTime;
   }
 
+  function defaultFftConfig() {
+    return {
+      enabled: false,
+      size: 1024,          // 256 | 512 | 1024 | 2048 | 4096
+      window: 'hann',      // 'hann' | 'hamming' | 'blackman' | 'rect' | 'kaiser_auto' | 'kaiser'
+      kaiserBeta: 5.0,     // Manual Kaiser beta (0..14)
+      scale: 'linear',     // 'linear' | 'db'
+      removeDc: true,
+    };
+  }
+
+  function besselI0(x) {
+    let sum = 1;
+    let term = 1;
+    const halfX = x * 0.5;
+    for (let k = 1; k <= 24; k += 1) {
+      const r = halfX / k;
+      term *= r * r;
+      sum += term;
+      if (term < sum * 1e-12) break;
+    }
+    return sum;
+  }
+
+  function kaiserBetaFromAtten(aDb) {
+    if (aDb > 50) return 0.1102 * (aDb - 8.7);
+    if (aDb >= 21) return 0.5842 * Math.pow(aDb - 21, 0.4) + 0.07886 * (aDb - 21);
+    return 0;
+  }
+
+  function fftRadix2(re, im) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i += 1) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) {
+        const tr = re[i]; re[i] = re[j]; re[j] = tr;
+      }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = (-2 * Math.PI) / len;
+      const wLenRe = Math.cos(ang);
+      const wLenIm = Math.sin(ang);
+      const half = len >> 1;
+      for (let i = 0; i < n; i += len) {
+        let wRe = 1;
+        let wIm = 0;
+        for (let k = 0; k < half; k += 1) {
+          const uRe = re[i + k];
+          const uIm = im[i + k];
+          const vRe = re[i + k + half] * wRe - im[i + k + half] * wIm;
+          const vIm = re[i + k + half] * wIm + im[i + k + half] * wRe;
+          re[i + k] = uRe + vRe;
+          im[i + k] = uIm + vIm;
+          re[i + k + half] = uRe - vRe;
+          im[i + k + half] = uIm - vIm;
+          const nextRe = wRe * wLenRe - wIm * wLenIm;
+          wIm = wRe * wLenIm + wIm * wLenRe;
+          wRe = nextRe;
+        }
+      }
+    }
+  }
+
+  function computeFFT(times, values, opts = {}) {
+    const reqSize = Math.max(64, Math.min(8192, Number(opts.size) || 1024));
+    const winKind = opts.window || 'hann';
+    const scale = opts.scale === 'db' ? 'db' : 'linear';
+    const removeDc = opts.removeDc !== false;
+
+    const total = Math.min(times?.length || 0, values?.length || 0);
+    if (total < 64) return null;
+
+    // Extract contiguous finite tail segment (stop at NaN pause gaps)
+    let end = total - 1;
+    while (end >= 0 && (!Number.isFinite(values[end]) || !Number.isFinite(times[end]))) end -= 1;
+    if (end < 63) return null;
+    let start = end;
+    const minStart = Math.max(0, end - reqSize + 1);
+    while (start > minStart && Number.isFinite(values[start - 1]) && Number.isFinite(times[start - 1])) {
+      start -= 1;
+    }
+    const avail = end - start + 1;
+    let n = 1;
+    while ((n << 1) <= avail && (n << 1) <= reqSize) n <<= 1;
+    if (n < 64) return null;
+    const off = end - n + 1;
+
+    // Robust sampling rate via median positive dt
+    const dts = [];
+    for (let i = 1; i < n; i += 1) {
+      const dt = times[off + i] - times[off + i - 1];
+      if (dt > 1e-9 && Number.isFinite(dt)) dts.push(dt);
+    }
+    if (!dts.length) return null;
+    dts.sort((a, b) => a - b);
+    const medDt = dts[dts.length >> 1];
+    if (!(medDt > 0)) return null;
+    const fs = 1 / medDt;
+
+    // Optional DC removal
+    let mean = 0;
+    if (removeDc) {
+      for (let i = 0; i < n; i += 1) mean += values[off + i];
+      mean /= n;
+    }
+
+    const denom = n > 1 ? n - 1 : 1;
+    const bins = (n >> 1) + 1;
+
+    // Adaptive Kaiser beta estimation via pilot Hann spectrum + EMA smoothing
+    let beta = null;
+    if (winKind === 'kaiser') {
+      beta = Math.min(14, Math.max(0, Number.isFinite(Number(opts.kaiserBeta)) ? Number(opts.kaiserBeta) : 5));
+    } else if (winKind === 'kaiser_auto') {
+      const pRe = new Float64Array(n);
+      const pIm = new Float64Array(n);
+      for (let i = 0; i < n; i += 1) {
+        pRe[i] = (values[off + i] - mean) * 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
+      }
+      fftRadix2(pRe, pIm);
+      const acMags = new Float64Array(bins - 1);
+      let maxM = 0;
+      for (let k = 1; k < bins; k += 1) {
+        const m = Math.hypot(pRe[k], pIm[k]);
+        acMags[k - 1] = m;
+        if (m > maxM) maxM = m;
+      }
+      acMags.sort();
+      const medFloor = acMags[acMags.length >> 1];
+      const aDb = maxM > 0 ? 20 * Math.log10(maxM / Math.max(medFloor, 1e-12)) + 10 : 30;
+      const rawBeta = Math.min(10, Math.max(2, kaiserBetaFromAtten(aDb)));
+      beta = Number.isFinite(opts.prevBeta) ? opts.prevBeta * 0.8 + rawBeta * 0.2 : rawBeta;
+    }
+
+    // Windowing + coherent gain
+    const re = new Float64Array(n);
+    const im = new Float64Array(n);
+    let winSum = 0;
+    const invI0 = beta != null ? 1 / besselI0(beta) : 1;
+    for (let i = 0; i < n; i += 1) {
+      let w = 1;
+      if (beta != null) {
+        const u = (2 * i) / denom - 1;
+        w = besselI0(beta * Math.sqrt(Math.max(0, 1 - u * u))) * invI0;
+      } else if (winKind === 'hann') {
+        w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
+      } else if (winKind === 'hamming') {
+        w = 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / denom);
+      } else if (winKind === 'blackman') {
+        const a = (2 * Math.PI * i) / denom;
+        w = 0.42 - 0.5 * Math.cos(a) + 0.08 * Math.cos(2 * a);
+      }
+      winSum += w;
+      re[i] = (values[off + i] - mean) * w;
+    }
+    if (!(winSum > 0)) winSum = n;
+
+    fftRadix2(re, im);
+
+    const freqs = new Array(bins);
+    const mags = new Array(bins);
+    let peakFreq = 0;
+    let peakMag = -Infinity;
+    for (let k = 0; k < bins; k += 1) {
+      freqs[k] = (k * fs) / n;
+      const raw = Math.hypot(re[k], im[k]);
+      const amp = (k === 0 || k === bins - 1) ? raw / winSum : (2 * raw) / winSum;
+      const val = scale === 'db' ? 20 * Math.log10(Math.max(amp, 1e-12)) : amp;
+      mags[k] = val;
+      if (k > 0 && val > peakMag) {
+        peakMag = val;
+        peakFreq = freqs[k];
+      }
+    }
+    return { freqs, mags, fs, n, peakFreq, peakMag: Number.isFinite(peakMag) ? peakMag : 0, beta };
+  }
+
   function defaultPageConfig(index, slots = [], autoPopulate = false) {
     return {
       id: `page-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -130,11 +311,15 @@
       baselineRatio: 0.88,   // Fixed purple dashed "Now" baseline at 88% X; waveform moves left
       wheelMode: 'xy',       // 'xy' | 'x' | 'y'
       plotMode: 'line',      // 'line' | 'points' | 'line_points'
+      coordMode: 'yt',       // 'yt' | 'xy'
+      xyXChannel: null,      // X source channel in XY mode
+      xyEqualAspect: false,  // 1:1 equal aspect ratio lock in XY mode
       statsEnabled: false,
       statsLive: false,
       statsChannel: null,
       statsRange: null,      // [t0, t1] in seconds
       trigger: defaultTriggerConfig(),
+      fft: defaultFftConfig(),
       showSidebar: true,     // Right-side collapsible read-only legend & live value panel
     };
   }
@@ -261,6 +446,15 @@
       this.lastSidebarEmitTs = 0;
       this.lastStatsEmitTs = 0;
       this._statsCache = null;
+      this.fftPlot = null;
+      this.fftEl = null;
+      this.fftViewX = null;
+      this.fftViewY = null;
+      this.lastFftEmitTs = 0;
+      this._fftAutoBeta = null;
+      this.xyEl = null;
+      this.xyBounds = null;
+      this.xyHover = null;
 
       this.bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('axon-scope-sync') : null;
       if (this.bc) {
@@ -329,6 +523,18 @@
       tr.preRatio = Math.min(0.85, Math.max(0.05, Number(tr.preRatio) || 0.2));
       tr.holdoffMs = Math.max(0, Number.isFinite(Number(tr.holdoffMs)) ? Number(tr.holdoffMs) : 100);
       p.trigger = tr;
+      p.coordMode = p.coordMode === 'xy' ? 'xy' : 'yt';
+      p.xyXChannel = typeof p.xyXChannel === 'string' && p.xyXChannel ? p.xyXChannel : null;
+      p.xyEqualAspect = !!p.xyEqualAspect;
+      const ft = { ...defaultFftConfig(), ...(p.fft && typeof p.fft === 'object' ? p.fft : {}) };
+      ft.enabled = !!ft.enabled;
+      if (![256, 512, 1024, 2048, 4096].includes(Number(ft.size))) ft.size = 1024;
+      else ft.size = Number(ft.size);
+      if (!['hann', 'hamming', 'blackman', 'rect', 'kaiser_auto', 'kaiser'].includes(ft.window)) ft.window = 'hann';
+      ft.kaiserBeta = Math.min(14, Math.max(0, Number.isFinite(Number(ft.kaiserBeta)) ? Number(ft.kaiserBeta) : 5.0));
+      ft.scale = ft.scale === 'db' ? 'db' : 'linear';
+      ft.removeDc = ft.removeDc !== false;
+      p.fft = ft;
       return p;
     }
 
@@ -639,6 +845,9 @@
       p.dynamicY = true;
       this.viewX = null;
       this.laneY.clear();
+      this.xyBounds = null;
+      this.fftViewX = null;
+      this.fftViewY = null;
       this._savePages(false);
       this.dirty = true;
       this.renderPageTabs();
@@ -813,11 +1022,39 @@
         this._statsCache = this._computeStats(p, this.activeLaneIndex());
       }
       this._savePages(true);
-      if (patch.plotMode !== undefined) this._rebuildPlots();
+      if (patch.plotMode !== undefined || patch.coordMode !== undefined) {
+        this.xyBounds = null;
+        this.fftViewX = null;
+        this.fftViewY = null;
+        this._rebuildPlots();
+      }
       this.renderPageTabs();
       this._renderRightSidebar();
       this._resizePlotsToHost();
       this.dirty = true;
+    }
+
+    updateFft(patch) {
+      const p = this.activePage();
+      if (!p) return;
+      const prevEnabled = !!p.fft.enabled;
+      Object.assign(p.fft, patch);
+      this.fftViewX = null;
+      this.fftViewY = null;
+      this.lastFftEmitTs = 0;
+      this._fftAutoBeta = null;
+      this._savePages(true);
+      if (prevEnabled !== !!p.fft.enabled || patch.scale !== undefined) {
+        this._rebuildPlots();
+      }
+      this.dirty = true;
+    }
+
+    _resolveXyXChannel(page) {
+      if (!page) return null;
+      const sel = this.pageAllSelectedChannels(page);
+      if (page.xyXChannel && sel.includes(page.xyXChannel)) return page.xyXChannel;
+      return sel[0] || this.slots[0] || null;
     }
 
     refreshTheme() {
@@ -1049,6 +1286,44 @@
               <button type="button" data-cm-plot="line_points">${rd(p.plotMode === 'line_points')}点线图 (Line+Pts)</button>
             </div>
           </div>
+          <div class="${subCls('coord')}" data-cm-sub="coord">
+            ${menuSvg('xy')}<span>坐标模式 (${p.coordMode.toUpperCase()})</span><i class="cm-arrow">›</i>
+            <div class="cm-submenu">
+              <button type="button" data-cm-coord="yt">${rd(p.coordMode === 'yt')}YT 时域图</button>
+              <button type="button" data-cm-coord="xy">${rd(p.coordMode === 'xy')}XY 相图 / 轨迹</button>
+              <div class="cm-sep"></div>
+              <button type="button" data-cm="toggle-xy-aspect">${ck(p.xyEqualAspect)}<span>XY 等比例锁定 (1:1)</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">XY 模式 X 通道源</div>
+              ${(this.pageAllSelectedChannels(p).length
+                ? this.pageAllSelectedChannels(p).map((pth) => {
+                    const chIdx = this.slots.indexOf(pth);
+                    const activeX = this._resolveXyXChannel(p);
+                    return `<button type="button" data-cm-xy-x="${escHtml(pth)}">${rd(activeX === pth)}<i class="cm-dot" style="background:${this.colorForSlot(pth)}"></i><span>CH${chIdx} ${escHtml(pth.split('.').pop())}</span></button>`;
+                  }).join('')
+                : '<div class="cm-empty">请先添加通道</div>')}
+            </div>
+          </div>
+          <div class="${subCls('fft')}" data-cm-sub="fft">
+            ${menuSvg('fft')}<span>FFT 频谱分析</span><i class="cm-arrow">›</i>
+            <div class="cm-submenu">
+              <button type="button" data-cm="toggle-fft">${ck(p.fft.enabled)}<span>${p.fft.enabled ? '隐藏 FFT 频谱图' : '显示 FFT 频谱图'}</span></button>
+              <button type="button" data-cm="toggle-fft-dc">${ck(p.fft.removeDc)}<span>去除直流分量 (Remove DC)</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">FFT 点数</div>
+              ${[256, 512, 1024, 2048, 4096].map((sz) => `<button type="button" data-cm-fft-size="${sz}">${rd(p.fft.size === sz)}${sz} 点</button>`).join('')}
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">窗函数</div>
+              ${[['kaiser_auto', 'Kaiser (自适应 β)'], ['hann', 'Hann (汉宁窗)'], ['hamming', 'Hamming (海明窗)'], ['blackman', 'Blackman'], ['rect', 'Rect (矩形窗)']].map(([w, lbl]) =>
+                `<button type="button" data-cm-fft-win="${w}">${rd(p.fft.window === w)}${lbl}</button>`
+              ).join('')}
+              <button type="button" data-cm="fft-kaiser-beta">${rd(p.fft.window === 'kaiser')}<span>Kaiser 手动 β (${Number(p.fft.kaiserBeta ?? 5).toFixed(1)})…</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">纵轴刻度</div>
+              <button type="button" data-cm-fft-scale="linear">${rd(p.fft.scale === 'linear')}线性幅值 (Linear)</button>
+              <button type="button" data-cm-fft-scale="db">${rd(p.fft.scale === 'db')}分贝 (dB)</button>
+            </div>
+          </div>
           <div class="${subCls('cursor')}" data-cm-sub="cursor">
             ${menuSvg('cursor')}<span>光标设置</span><i class="cm-arrow">›</i>
             <div class="cm-submenu">
@@ -1202,6 +1477,31 @@
           this._openContextMenu(left, top, safeLane, 'plotmode');
           return;
         }
+        if (btn.dataset.cmCoord) {
+          this.updatePageSetting({ coordMode: btn.dataset.cmCoord });
+          this._openContextMenu(left, top, safeLane, 'coord');
+          return;
+        }
+        if (btn.dataset.cmXyX) {
+          this.updatePageSetting({ coordMode: 'xy', xyXChannel: btn.dataset.cmXyX });
+          this._openContextMenu(left, top, safeLane, 'coord');
+          return;
+        }
+        if (btn.dataset.cmFftSize) {
+          this.updateFft({ enabled: true, size: Number(btn.dataset.cmFftSize) });
+          this._openContextMenu(left, top, safeLane, 'fft');
+          return;
+        }
+        if (btn.dataset.cmFftWin) {
+          this.updateFft({ enabled: true, window: btn.dataset.cmFftWin });
+          this._openContextMenu(left, top, safeLane, 'fft');
+          return;
+        }
+        if (btn.dataset.cmFftScale) {
+          this.updateFft({ enabled: true, scale: btn.dataset.cmFftScale });
+          this._openContextMenu(left, top, safeLane, 'fft');
+          return;
+        }
         if (btn.dataset.cmStach) {
           this.updatePageSetting({ statsEnabled: true, statsChannel: btn.dataset.cmStach });
           this._openContextMenu(left, top, safeLane, 'stats');
@@ -1249,6 +1549,11 @@
           this._promptTriggerHysteresis();
           return;
         }
+        if (act === 'fft-kaiser-beta') {
+          this.menuEl.classList.add('hidden');
+          this._promptKaiserBeta();
+          return;
+        }
         if (act === 'custom-lanes') {
           this.menuEl.classList.add('hidden');
           this._promptCustomLanes();
@@ -1269,6 +1574,9 @@
         else if (act === 'toggle-dyny') this.updatePageSetting({ dynamicY: !p.dynamicY });
         else if (act === 'autoy') this.autoFitYOnce(safeLane);
         else if (act === 'toggle-stats') this.updatePageSetting({ statsEnabled: !p.statsEnabled });
+        else if (act === 'toggle-xy-aspect') this.updatePageSetting({ xyEqualAspect: !p.xyEqualAspect });
+        else if (act === 'toggle-fft') this.updateFft({ enabled: !p.fft.enabled });
+        else if (act === 'toggle-fft-dc') this.updateFft({ removeDc: !p.fft.removeDc });
         else if (act === 'toggle-stats-live') this.updatePageSetting({ statsEnabled: true, statsLive: !p.statsLive });
         else if (act === 'refresh-stats') {
           this._statsCache = this._computeStats(p, safeLane);
@@ -1335,6 +1643,17 @@
       if (ans == null || !ans.trim()) return;
       const v = Number(ans);
       if (Number.isFinite(v) && v >= 0) this.updateTrigger({ hysteresis: v });
+    }
+
+    _promptKaiserBeta() {
+      const p = this.activePage();
+      if (!p) return;
+      const ans = window.prompt('输入 Kaiser 窗形状参数 β（0=矩形, 5≈汉宁, 8.6≈布莱克曼, 最大 14）：', String(p.fft.kaiserBeta ?? 5));
+      if (ans == null || !ans.trim()) return;
+      const v = Number(ans);
+      if (Number.isFinite(v) && v >= 0 && v <= 14) {
+        this.updateFft({ enabled: true, window: 'kaiser', kaiserBeta: v });
+      }
     }
 
     _evalTriggerSample(page, buf, tSec, slotPaths, rowValues) {
@@ -1510,7 +1829,7 @@
     }
 
     _resizePlotsToHost() {
-      if (!this.host || !this.plots.length) return;
+      if (!this.host) return;
       this.laneEls.forEach((item, idx) => {
         const u = this.plots[idx];
         if (!u) return;
@@ -1519,6 +1838,20 @@
           u.setSize({ width: Math.floor(r.width), height: Math.floor(r.height) });
         }
       });
+      if (this.fftPlot && this.fftEl?.cell) {
+        const r = this.fftEl.cell.getBoundingClientRect();
+        if (r.width > 30 && r.height > 30) {
+          this.fftPlot.setSize({ width: Math.floor(r.width), height: Math.floor(r.height) });
+        }
+      }
+      if (this.xyEl?.cell && this.xyEl?.canvas) {
+        const r = this.xyEl.cell.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        if (r.width > 30 && r.height > 30) {
+          this.xyEl.canvas.width = Math.floor(r.width * dpr);
+          this.xyEl.canvas.height = Math.floor(r.height * dpr);
+        }
+      }
       this.dirty = true;
     }
 
@@ -1527,16 +1860,33 @@
       for (const u of this.plots) u.destroy();
       this.plots = [];
       this.laneEls = [];
+      if (this.fftPlot) {
+        this.fftPlot.destroy();
+        this.fftPlot = null;
+      }
+      this.fftEl = null;
+      this.xyEl = null;
       this.host.innerHTML = '';
 
       const page = this.activePage();
       if (!page) return;
+      const tc = this._themeColors();
+
+      if (page.coordMode === 'xy') {
+        this.host.style.gridTemplateColumns = 'minmax(0, 1fr)';
+        this.host.style.gridTemplateRows = 'minmax(0, 1fr)';
+        this._buildXYView(page);
+        return;
+      }
+
       const laneCount = page.laneCount;
+      const showFft = !!page.fft?.enabled;
       this.host.style.gridTemplateColumns = 'minmax(0, 1fr)';
-      this.host.style.gridTemplateRows = `repeat(${laneCount}, minmax(0, 1fr))`;
+      this.host.style.gridTemplateRows = showFft
+        ? `repeat(${laneCount}, minmax(0, 1fr)) minmax(120px, 0.58fr)`
+        : `repeat(${laneCount}, minmax(0, 1fr))`;
 
       const syncGroup = window.uPlot.sync(page.id);
-      const tc = this._themeColors();
 
       for (let laneIdx = 0; laneIdx < laneCount; laneIdx += 1) {
         const channels = this.laneChannels(page, laneIdx);
@@ -1693,6 +2043,622 @@
           hudPts: hud.querySelector('.hud-pts'),
         });
       }
+
+      if (showFft) {
+        this._buildFftPlot(page, tc);
+      }
+    }
+
+    /* ==================== Real-Time FFT Sub-Plot (uPlot) ==================== */
+    _buildFftPlot(page, tc) {
+      const channels = this.laneChannels(page, this.activeLaneIndex());
+      const cell = document.createElement('div');
+      cell.className = 'scope-fft-cell';
+      this.host.appendChild(cell);
+
+      const yBadge = document.createElement('div');
+      yBadge.className = 'scope-y-cursor-pill hidden';
+      cell.appendChild(yBadge);
+
+      const xBadge = document.createElement('div');
+      xBadge.className = 'scope-x-cursor-pill hidden';
+      cell.appendChild(xBadge);
+
+      const tag = document.createElement('div');
+      tag.className = 'scope-lane-tag scope-fft-tag';
+      tag.textContent = `FFT · ${page.fft.scale === 'db' ? 'dB' : 'Linear'} · ${page.fft.window}`;
+      cell.appendChild(tag);
+
+      const hud = document.createElement('div');
+      hud.className = 'scope-hud-corner scope-fft-hud';
+      hud.innerHTML = '<span class="fft-info">FFT 等待采样…</span>';
+      cell.appendChild(hud);
+
+      const rect = cell.getBoundingClientRect();
+      const width = Math.max(200, Math.floor(rect.width || this.host.clientWidth || 640));
+      const height = Math.max(100, Math.floor(rect.height || 150));
+
+      const series = [
+        { label: 'Hz' },
+        ...channels.map((pth) => ({
+          label: pth,
+          stroke: this.colorForSlot(pth),
+          width: 1.6,
+          points: { show: false },
+        })),
+      ];
+
+      const isDb = page.fft.scale === 'db';
+      const opts = {
+        width,
+        height,
+        series,
+        legend: { show: false },
+        padding: [8, 10, 4, 2],
+        cursor: {
+          drag: { x: false, y: false, setScale: false },
+          focus: { prox: 24 },
+          points: { size: 4 },
+        },
+        scales: { x: { time: false, auto: false }, y: { auto: false } },
+        axes: [
+          {
+            show: true,
+            stroke: tc.axis,
+            grid: { stroke: tc.grid, width: 1 },
+            ticks: { stroke: tc.grid, width: 1, size: 4 },
+            font: '10px "JetBrains Mono", Consolas, monospace',
+            values: (_u, splits) => splits.map((v) => `${Number(v).toFixed(v >= 100 ? 0 : 1)}Hz`),
+            size: 22,
+          },
+          {
+            stroke: tc.axis,
+            grid: { stroke: tc.grid, width: 1 },
+            ticks: { stroke: tc.grid, width: 1, size: 3 },
+            font: '10px "JetBrains Mono", Consolas, monospace',
+            values: (_u, splits) => splits.map((v) => (isDb ? `${Number(v).toFixed(0)}dB` : fmtVal(v))),
+            size: 54,
+          },
+        ],
+        hooks: {
+          setCursor: [(u) => {
+            const top = u.cursor.top;
+            const left = u.cursor.left;
+            const plotH = u.bbox.height / devicePixelRatio;
+            const plotW = u.bbox.width / devicePixelRatio;
+            if (top == null || top < 0 || top > plotH) {
+              yBadge.classList.add('hidden');
+            } else {
+              const yVal = u.posToVal(top, 'y');
+              if (Number.isFinite(yVal)) {
+                yBadge.textContent = isDb ? `${yVal.toFixed(1)}dB` : fmtVal(yVal);
+                yBadge.style.top = `${u.bbox.top / devicePixelRatio + top}px`;
+                yBadge.classList.remove('hidden');
+              }
+            }
+            if (left == null || left < 0 || left > plotW) {
+              xBadge.classList.add('hidden');
+            } else {
+              const xVal = u.posToVal(left, 'x');
+              if (Number.isFinite(xVal)) {
+                xBadge.textContent = `${xVal.toFixed(2)}Hz`;
+                xBadge.style.left = `${u.bbox.left / devicePixelRatio + left}px`;
+                xBadge.style.top = `${u.bbox.top / devicePixelRatio + plotH + 2}px`;
+                xBadge.classList.remove('hidden');
+              }
+            }
+          }],
+        },
+      };
+
+      const emptyData = Array.from({ length: channels.length + 1 }, () => []);
+      const u = new window.uPlot(opts, emptyData, cell);
+
+      // Wheel zoom, left-drag pan, and dblclick reset on FFT plot
+      cell.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const r = u.over.getBoundingClientRect();
+        const relX = e.clientX - r.left;
+        const relY = e.clientY - r.top;
+        const factor = e.deltaY < 0 ? 0.82 : 1 / 0.82;
+        const doX = !(relX < 0 || e.ctrlKey);
+        const doY = !(relY > r.height || e.shiftKey);
+        if (doX && r.width > 10 && Number.isFinite(u.scales.x.min) && Number.isFinite(u.scales.x.max)) {
+          const [x0, x1] = this.fftViewX || [u.scales.x.min, u.scales.x.max];
+          const span = x1 - x0;
+          if (span > 1e-4) {
+            const ratio = Math.min(1, Math.max(0, relX / r.width));
+            const anchor = x0 + span * ratio;
+            const nextSpan = Math.max(0.1, span * factor);
+            this.fftViewX = [Math.max(0, anchor - nextSpan * ratio), anchor + nextSpan * (1 - ratio)];
+          }
+        }
+        if (doY && r.height > 10 && Number.isFinite(u.scales.y.min) && Number.isFinite(u.scales.y.max)) {
+          const [y0, y1] = this.fftViewY || [u.scales.y.min, u.scales.y.max];
+          const span = y1 - y0;
+          if (span > 1e-8) {
+            const ratio = 1 - Math.min(1, Math.max(0, relY / r.height));
+            const anchor = y0 + span * ratio;
+            const nextSpan = Math.max(1e-6, span * factor);
+            this.fftViewY = [anchor - nextSpan * ratio, anchor + nextSpan * (1 - ratio)];
+          }
+        }
+        this.lastFftEmitTs = 0;
+        this.dirty = true;
+      }, { passive: false });
+
+      u.over.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        u.over.setPointerCapture(e.pointerId);
+        u.over.style.cursor = 'grabbing';
+        const sx = e.clientX;
+        const sy = e.clientY;
+        const ix = this.fftViewX || [u.scales.x.min ?? 0, u.scales.x.max ?? 100];
+        const iy = this.fftViewY || [u.scales.y.min ?? 0, u.scales.y.max ?? 1];
+        const onMove = (ev) => {
+          const dx = ev.clientX - sx;
+          const dy = ev.clientY - sy;
+          const ow = Math.max(1, u.over.clientWidth);
+          const oh = Math.max(1, u.over.clientHeight);
+          const shiftX = -(dx / ow) * (ix[1] - ix[0]);
+          const shiftY = (dy / oh) * (iy[1] - iy[0]);
+          this.fftViewX = [Math.max(0, ix[0] + shiftX), Math.max(0.1, ix[1] + shiftX)];
+          this.fftViewY = [iy[0] + shiftY, iy[1] + shiftY];
+          this.lastFftEmitTs = 0;
+          this.dirty = true;
+        };
+        const onUp = () => {
+          u.over.style.cursor = '';
+          u.over.removeEventListener('pointermove', onMove);
+          u.over.removeEventListener('pointerup', onUp);
+          u.over.removeEventListener('pointercancel', onUp);
+        };
+        u.over.addEventListener('pointermove', onMove);
+        u.over.addEventListener('pointerup', onUp);
+        u.over.addEventListener('pointercancel', onUp);
+      });
+
+      u.over.addEventListener('dblclick', (e) => {
+        if (e.button !== 0) return;
+        this.fftViewX = null;
+        this.fftViewY = null;
+        this.lastFftEmitTs = 0;
+        this.dirty = true;
+      });
+
+      this.fftPlot = u;
+      this.fftEl = { cell, yBadge, xBadge, info: hud.querySelector('.fft-info'), tag };
+    }
+
+    _updateFftPlot(page, buf) {
+      if (!this.fftPlot || !this.fftEl || !page?.fft?.enabled || !buf) return;
+      const channels = this.laneChannels(page, this.activeLaneIndex());
+      if (!channels.length || buf.count < 64) {
+        if (this.fftEl.info) this.fftEl.info.textContent = `FFT · 需 ≥64 采样点 (当前 ${buf.count})`;
+        return;
+      }
+      const take = Math.min(buf.count, page.fft.size);
+      const startIdx = buf.count - take;
+      const times = new Float64Array(take);
+      for (let i = 0; i < take; i += 1) {
+        times[i] = buf.times[buf.linearIndex(startIdx + i)];
+      }
+
+      let freqs = null;
+      let fs = 0;
+      let nUsed = 0;
+      let bestPeakFreq = 0;
+      let bestPeakMag = -Infinity;
+      let bestPeakCh = '';
+      let effBeta = null;
+      const magSeries = [];
+
+      for (const pth of channels) {
+        const col = buf.cols.get(pth);
+        if (!col) { magSeries.push([]); continue; }
+        const vals = new Float32Array(take);
+        for (let i = 0; i < take; i += 1) {
+          vals[i] = col[buf.linearIndex(startIdx + i)];
+        }
+        const res = computeFFT(times, vals, { ...page.fft, prevBeta: this._fftAutoBeta });
+        if (!res) { magSeries.push([]); continue; }
+        if (!freqs) {
+          freqs = res.freqs;
+          fs = res.fs;
+          nUsed = res.n;
+          effBeta = res.beta;
+          if (page.fft.window === 'kaiser_auto' && Number.isFinite(res.beta)) {
+            this._fftAutoBeta = res.beta;
+          }
+        }
+        magSeries.push(res.mags);
+        if (res.peakMag > bestPeakMag) {
+          bestPeakMag = res.peakMag;
+          bestPeakFreq = res.peakFreq;
+          const ci = this.slots.indexOf(pth);
+          bestPeakCh = `CH${ci >= 0 ? ci : ''}`;
+        }
+      }
+
+      if (!freqs || !freqs.length) {
+        if (this.fftEl.info) this.fftEl.info.textContent = 'FFT · 连续有效点数不足 64';
+        return;
+      }
+
+      const data = [freqs, ...magSeries.map((m) => (m.length === freqs.length ? m : new Array(freqs.length).fill(null)))];
+      const [xMin, xMax] = this.fftViewX || [0, freqs[freqs.length - 1] || 1];
+      let [yMin, yMax] = this.fftViewY || this._autoYBoundsFromData(data);
+      if (!this.fftViewY && page.fft.scale === 'linear') yMin = Math.max(0, yMin);
+
+      this.fftPlot.batch(() => {
+        this.fftPlot.setData(data, false);
+        this.fftPlot.setScale('x', { min: xMin, max: xMax });
+        this.fftPlot.setScale('y', { min: yMin, max: yMax });
+      });
+
+      if (this.fftEl.info) {
+        const magTxt = page.fft.scale === 'db' ? `${bestPeakMag.toFixed(1)} dB` : fmtVal(bestPeakMag);
+        this.fftEl.info.textContent = `fs≈${fs.toFixed(1)}Hz · N=${nUsed} · Peak ${bestPeakCh}: ${bestPeakFreq.toFixed(2)}Hz (${magTxt})`;
+      }
+      if (this.fftEl.tag) {
+        const winLabel = effBeta != null ? `kaiser(β=${effBeta.toFixed(1)})` : page.fft.window;
+        this.fftEl.tag.textContent = `FFT · ${page.fft.scale === 'db' ? 'dB' : 'Linear'} · ${winLabel}${page.fft.removeDc ? ' · AC' : ''}`;
+      }
+    }
+
+    /* ==================== XY Phase / Trajectory Renderer (High-DPI Canvas 2D) ==================== */
+    _buildXYView(page) {
+      const cell = document.createElement('div');
+      cell.className = 'scope-xy-cell';
+      this.host.appendChild(cell);
+
+      const canvas = document.createElement('canvas');
+      canvas.className = 'scope-xy-canvas';
+      cell.appendChild(canvas);
+
+      const yBadge = document.createElement('div');
+      yBadge.className = 'scope-y-cursor-pill hidden';
+      cell.appendChild(yBadge);
+
+      const xBadge = document.createElement('div');
+      xBadge.className = 'scope-x-cursor-pill hidden';
+      cell.appendChild(xBadge);
+
+      const tag = document.createElement('div');
+      tag.className = 'scope-lane-tag scope-xy-tag';
+      cell.appendChild(tag);
+
+      const hud = document.createElement('div');
+      hud.className = 'scope-hud-corner';
+      hud.innerHTML = '<span class="hud-fps">FPS: 0.0</span><span class="hud-pts">Pts: 0</span>';
+      cell.appendChild(hud);
+
+      const r = cell.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(200, Math.floor((r.width || this.host.clientWidth || 640) * dpr));
+      canvas.height = Math.max(120, Math.floor((r.height || this.host.clientHeight || 260) * dpr));
+
+      const pad = { left: 56, right: 14, top: 12, bottom: 24 };
+
+      cell.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const b = this.xyBounds || this._lastXyComputedBounds;
+        if (!b) return;
+        const rect = cell.getBoundingClientRect();
+        const relX = e.clientX - rect.left - pad.left;
+        const relY = e.clientY - rect.top - pad.top;
+        const pw = Math.max(10, rect.width - pad.left - pad.right);
+        const ph = Math.max(10, rect.height - pad.top - pad.bottom);
+        const factor = e.deltaY < 0 ? 0.82 : 1 / 0.82;
+        const doX = !(relX < 0 || e.ctrlKey);
+        const doY = !(relY > ph || e.shiftKey);
+        const next = { ...b };
+        if (doX) {
+          const rx = Math.min(1, Math.max(0, relX / pw));
+          const span = b.xMax - b.xMin;
+          const anchor = b.xMin + span * rx;
+          const ns = Math.max(1e-6, span * factor);
+          next.xMin = anchor - ns * rx;
+          next.xMax = anchor + ns * (1 - rx);
+        }
+        if (doY) {
+          const ry = 1 - Math.min(1, Math.max(0, relY / ph));
+          const span = b.yMax - b.yMin;
+          const anchor = b.yMin + span * ry;
+          const ns = Math.max(1e-6, span * factor);
+          next.yMin = anchor - ns * ry;
+          next.yMax = anchor + ns * (1 - ry);
+        }
+        this.xyBounds = next;
+        page.dynamicY = false;
+        this.dirty = true;
+      }, { passive: false });
+
+      cell.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        const activeEl = document.activeElement;
+        if (activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) activeEl.blur();
+        e.preventDefault();
+        cell.setPointerCapture(e.pointerId);
+        cell.style.cursor = 'grabbing';
+        const sx = e.clientX;
+        const sy = e.clientY;
+        const init = { ...(this.xyBounds || this._lastXyComputedBounds || { xMin: -1, xMax: 1, yMin: -1, yMax: 1 }) };
+        const rect = cell.getBoundingClientRect();
+        const pw = Math.max(10, rect.width - pad.left - pad.right);
+        const ph = Math.max(10, rect.height - pad.top - pad.bottom);
+        const onMove = (ev) => {
+          const dx = ev.clientX - sx;
+          const dy = ev.clientY - sy;
+          const shiftX = -(dx / pw) * (init.xMax - init.xMin);
+          const shiftY = (dy / ph) * (init.yMax - init.yMin);
+          this.xyBounds = {
+            xMin: init.xMin + shiftX,
+            xMax: init.xMax + shiftX,
+            yMin: init.yMin + shiftY,
+            yMax: init.yMax + shiftY,
+          };
+          page.dynamicY = false;
+          this.dirty = true;
+        };
+        const onUp = () => {
+          cell.style.cursor = '';
+          cell.removeEventListener('pointermove', onMove);
+          cell.removeEventListener('pointerup', onUp);
+          cell.removeEventListener('pointercancel', onUp);
+        };
+        cell.addEventListener('pointermove', onMove);
+        cell.addEventListener('pointerup', onUp);
+        cell.addEventListener('pointercancel', onUp);
+      });
+
+      cell.addEventListener('pointermove', (e) => {
+        const rect = cell.getBoundingClientRect();
+        this.xyHover = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+        this.dirty = true;
+      });
+      cell.addEventListener('pointerleave', () => {
+        this.xyHover = null;
+        yBadge.classList.add('hidden');
+        xBadge.classList.add('hidden');
+        this.dirty = true;
+      });
+
+      this.xyEl = {
+        cell,
+        canvas,
+        pad,
+        yBadge,
+        xBadge,
+        tag,
+        hudFps: hud.querySelector('.hud-fps'),
+        hudPts: hud.querySelector('.hud-pts'),
+      };
+    }
+
+    _renderXYPlot(page, buf) {
+      if (!this.xyEl?.canvas || !buf) return;
+      const { canvas, pad, yBadge, xBadge, tag, hudPts } = this.xyEl;
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.width / dpr;
+      const h = canvas.height / dpr;
+      const pw = Math.max(20, w - pad.left - pad.right);
+      const ph = Math.max(20, h - pad.top - pad.bottom);
+
+      const ctx = canvas.getContext('2d');
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      const light = document.documentElement.dataset.theme === 'light';
+      const tc = this._themeColors();
+      ctx.fillStyle = light ? '#F9FAFD' : '#0B0B10';
+      ctx.fillRect(0, 0, w, h);
+
+      const xCh = this._resolveXyXChannel(page);
+      const allCh = this.pageAllSelectedChannels(page);
+      const yChs = allCh.filter((c) => c !== xCh);
+      const drawYs = yChs.length ? yChs : (xCh ? [xCh] : []);
+      const xIdx = xCh ? this.slots.indexOf(xCh) : -1;
+      if (tag) {
+        const xLabel = xCh ? `CH${xIdx >= 0 ? xIdx : ''} ${xCh.split('.').pop()}` : '未选';
+        tag.textContent = `XY 相图 · X=${xLabel}${page.xyEqualAspect ? ' · 1:1' : ''} · 尾迹 ${page.windowSec}s`;
+      }
+      if (hudPts) hudPts.textContent = `Pts: ${fmtPtsCount(buf.count)}`;
+
+      if (!xCh || !drawYs.length || !buf.count) {
+        ctx.restore();
+        return;
+      }
+
+      const xArr = buf.cols.get(xCh);
+      const latestT = buf.times[buf.linearIndex(buf.count - 1)];
+      const minT = latestT - (page.windowSec || 10);
+      const i0 = Math.max(0, buf.findIndexByTime(minT));
+      const i1 = buf.count - 1;
+      const yArrs = drawYs.map((p) => buf.cols.get(p));
+
+      // Compute bounds
+      let b = (!page.dynamicY && this.xyBounds) ? { ...this.xyBounds } : null;
+      if (!b) {
+        let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+        for (let i = i0; i <= i1; i += 1) {
+          const pos = buf.linearIndex(i);
+          const xv = xArr ? xArr[pos] : NaN;
+          if (!Number.isFinite(xv)) continue;
+          if (xv < xMin) xMin = xv;
+          if (xv > xMax) xMax = xv;
+          for (let c = 0; c < yArrs.length; c += 1) {
+            const yv = yArrs[c] ? yArrs[c][pos] : NaN;
+            if (!Number.isFinite(yv)) continue;
+            if (yv < yMin) yMin = yv;
+            if (yv > yMax) yMax = yv;
+          }
+        }
+        if (!Number.isFinite(xMin) || !Number.isFinite(yMin)) {
+          b = { xMin: -1, xMax: 1, yMin: -1, yMax: 1 };
+        } else {
+          const xPad = xMax === xMin ? (Math.abs(xMin) * 0.1 || 1) : (xMax - xMin) * 0.08;
+          const yPad = yMax === yMin ? (Math.abs(yMin) * 0.1 || 1) : (yMax - yMin) * 0.08;
+          b = { xMin: xMin - xPad, xMax: xMax + xPad, yMin: yMin - yPad, yMax: yMax + yPad };
+        }
+      }
+
+      if (page.xyEqualAspect) {
+        const xSpan = b.xMax - b.xMin;
+        const ySpan = b.yMax - b.yMin;
+        const scale = Math.max(xSpan / pw, ySpan / ph);
+        const cx = (b.xMin + b.xMax) * 0.5;
+        const cy = (b.yMin + b.yMax) * 0.5;
+        b = {
+          xMin: cx - scale * pw * 0.5,
+          xMax: cx + scale * pw * 0.5,
+          yMin: cy - scale * ph * 0.5,
+          yMax: cy + scale * ph * 0.5,
+        };
+      }
+      this._lastXyComputedBounds = b;
+
+      const toPx = (v) => pad.left + ((v - b.xMin) / (b.xMax - b.xMin)) * pw;
+      const toPy = (v) => pad.top + (1 - (v - b.yMin) / (b.yMax - b.yMin)) * ph;
+
+      // Grid & ticks
+      ctx.strokeStyle = tc.grid;
+      ctx.lineWidth = 1;
+      ctx.fillStyle = tc.axis;
+      ctx.font = '10px "JetBrains Mono", Consolas, monospace';
+      const ticks = 5;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (let t = 0; t <= ticks; t += 1) {
+        const frac = t / ticks;
+        const py = pad.top + frac * ph;
+        const yv = b.yMax - frac * (b.yMax - b.yMin);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, py);
+        ctx.lineTo(pad.left + pw, py);
+        ctx.stroke();
+        ctx.fillText(fmtVal(yv), pad.left - 6, py);
+      }
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (let t = 0; t <= ticks; t += 1) {
+        const frac = t / ticks;
+        const px = pad.left + frac * pw;
+        const xv = b.xMin + frac * (b.xMax - b.xMin);
+        ctx.beginPath();
+        ctx.moveTo(px, pad.top);
+        ctx.lineTo(px, pad.top + ph);
+        ctx.stroke();
+        ctx.fillText(fmtVal(xv), px, pad.top + ph + 5);
+      }
+
+      // Clip plot area & render each Y trajectory
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left, pad.top, pw, ph);
+      ctx.clip();
+
+      const mode = page.plotMode || 'line';
+      const totalPts = i1 - i0 + 1;
+      const step = totalPts > 8000 ? Math.ceil(totalPts / 8000) : 1;
+
+      for (let c = 0; c < drawYs.length; c += 1) {
+        const col = this.colorForSlot(drawYs[c]);
+        const yArr = yArrs[c];
+        if (!xArr || !yArr) continue;
+        let lastPx = NaN;
+        let lastPy = NaN;
+
+        if (mode !== 'points') {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.75;
+          ctx.beginPath();
+          let penDown = false;
+          for (let i = i0; i <= i1; i += step) {
+            const pos = buf.linearIndex(i);
+            const xv = xArr[pos];
+            const yv = yArr[pos];
+            if (!Number.isFinite(xv) || !Number.isFinite(yv)) {
+              penDown = false;
+              continue;
+            }
+            const px = toPx(xv);
+            const py = toPy(yv);
+            if (!penDown) { ctx.moveTo(px, py); penDown = true; }
+            else ctx.lineTo(px, py);
+            lastPx = px;
+            lastPy = py;
+          }
+          ctx.stroke();
+        }
+
+        if (mode !== 'line') {
+          ctx.fillStyle = col;
+          for (let i = i0; i <= i1; i += step) {
+            const pos = buf.linearIndex(i);
+            const xv = xArr[pos];
+            const yv = yArr[pos];
+            if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+            const px = toPx(xv);
+            const py = toPy(yv);
+            ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
+            lastPx = px;
+            lastPy = py;
+          }
+        }
+
+        // Latest point highlight marker
+        const endPos = buf.linearIndex(i1);
+        const ex = xArr[endPos];
+        const ey = yArr[endPos];
+        if (Number.isFinite(ex) && Number.isFinite(ey)) {
+          lastPx = toPx(ex);
+          lastPy = toPy(ey);
+        }
+        if (Number.isFinite(lastPx) && Number.isFinite(lastPy)) {
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(lastPx, lastPy, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = light ? '#FFFFFF' : '#09090B';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
+
+      // Hover crosshair + red pills
+      if (this.xyHover) {
+        const hx = this.xyHover.x;
+        const hy = this.xyHover.y;
+        if (hx >= pad.left && hx <= pad.left + pw && hy >= pad.top && hy <= pad.top + ph) {
+          ctx.strokeStyle = 'rgba(248, 113, 113, 0.72)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hx, pad.top);
+          ctx.lineTo(hx, pad.top + ph);
+          ctx.moveTo(pad.left, hy);
+          ctx.lineTo(pad.left + pw, hy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const xVal = b.xMin + ((hx - pad.left) / pw) * (b.xMax - b.xMin);
+          const yVal = b.yMax - ((hy - pad.top) / ph) * (b.yMax - b.yMin);
+          yBadge.textContent = fmtVal(yVal);
+          yBadge.style.top = `${hy}px`;
+          yBadge.classList.remove('hidden');
+          xBadge.textContent = fmtVal(xVal);
+          xBadge.style.left = `${hx}px`;
+          xBadge.style.top = `${pad.top + ph + 2}px`;
+          xBadge.classList.remove('hidden');
+        } else {
+          yBadge.classList.add('hidden');
+          xBadge.classList.add('hidden');
+        }
+      }
+
+      ctx.restore();
+      ctx.restore();
     }
 
     _currentXBounds() {
@@ -2344,13 +3310,14 @@
 
     /* ==================== Screenshot Copy & Current-Lane CSV Export ==================== */
     async copyPlotScreenshot() {
-      if (!this.plots.length) {
+      const page = this.activePage();
+      const canvases = page?.coordMode === 'xy'
+        ? (this.xyEl?.canvas ? [this.xyEl.canvas] : [])
+        : [...this.plots.map((u) => u.ctx?.canvas), this.fftPlot?.ctx?.canvas].filter(Boolean);
+      if (!canvases.length) {
         this.onAction('toast', '暂无波形可截图');
         return;
       }
-      const page = this.activePage();
-      const canvases = this.plots.map((u) => u.ctx?.canvas).filter(Boolean);
-      if (!canvases.length) return;
       const totalW = Math.max(...canvases.map((c) => c.width));
       const totalH = canvases.reduce((acc, c) => acc + c.height, 0);
       const out = document.createElement('canvas');
@@ -2449,61 +3416,72 @@
         }
       }
 
-      if (this.dirty && this.renderEnabled && this.stageFocused && page && buf && this.plots.length) {
-        const win = page.windowSec || 10;
-        const ratio = page.baselineRatio || 0.88;
-        const latestT = buf.count > 0 ? buf.times[buf.linearIndex(buf.count - 1)] : null;
-        let xMin = 0;
-        let xMax = win;
+      if (this.dirty && this.renderEnabled && this.stageFocused && page && buf) {
+        if (page.coordMode === 'xy' && this.xyEl) {
+          this._renderXYPlot(page, buf);
+          this.framesRendered += 1;
+          this.dirty = false;
+        } else if (this.plots.length) {
+          const win = page.windowSec || 10;
+          const ratio = page.baselineRatio || 0.88;
+          const latestT = buf.count > 0 ? buf.times[buf.linearIndex(buf.count - 1)] : null;
+          let xMin = 0;
+          let xMax = win;
 
-        // Fixed right-side purple baseline or Trigger-anchored X window
-        const trigCfg = page.trigger;
-        const trigRt = trigCfg?.enabled ? this._getTriggerState(page) : null;
-        const useTrigAnchor = page.autoScroll && trigCfg?.enabled && trigRt?.trigTime != null && (
-          trigCfg.mode === 'normal' ||
-          (trigCfg.mode === 'auto' && latestT != null && (latestT - trigRt.trigTime) <= Math.max(1.2, win * 0.6))
-        );
+          // Fixed right-side purple baseline or Trigger-anchored X window
+          const trigCfg = page.trigger;
+          const trigRt = trigCfg?.enabled ? this._getTriggerState(page) : null;
+          const useTrigAnchor = page.autoScroll && trigCfg?.enabled && trigRt?.trigTime != null && (
+            trigCfg.mode === 'normal' ||
+            (trigCfg.mode === 'auto' && latestT != null && (latestT - trigRt.trigTime) <= Math.max(1.2, win * 0.6))
+          );
 
-        if (useTrigAnchor) {
-          const pre = trigCfg.preRatio || 0.2;
-          xMin = trigRt.trigTime - win * pre;
-          xMax = trigRt.trigTime + win * (1 - pre);
-        } else if (page.autoScroll || !this.viewX) {
-          if (latestT != null) {
-            xMin = latestT - win * ratio;
-            xMax = latestT + win * (1 - ratio);
+          if (useTrigAnchor) {
+            const pre = trigCfg.preRatio || 0.2;
+            xMin = trigRt.trigTime - win * pre;
+            xMax = trigRt.trigTime + win * (1 - pre);
+          } else if (page.autoScroll || !this.viewX) {
+            if (latestT != null) {
+              xMin = latestT - win * ratio;
+              xMax = latestT + win * (1 - ratio);
+            }
+          } else {
+            [xMin, xMax] = this.viewX;
           }
-        } else {
-          [xMin, xMax] = this.viewX;
-        }
 
-        this.plots.forEach((u, laneIdx) => {
-          const channels = this.laneChannels(page, laneIdx);
-          const pw = Math.max(200, Math.floor(u.bbox.width / devicePixelRatio));
-          const data = this._extractLaneData(buf, channels, xMin, xMax, pw);
-          const [yMin, yMax] = (!page.dynamicY && this.laneY.has(laneIdx))
-            ? this.laneY.get(laneIdx)
-            : this._autoYBoundsFromData(data);
-          if (!page.dynamicY && !this.laneY.has(laneIdx)) this.laneY.set(laneIdx, [yMin, yMax]);
-          u.batch(() => {
-            u.setData(data, false);
-            u.setScale('x', { min: xMin, max: xMax });
-            u.setScale('y', { min: yMin, max: yMax });
+          this.plots.forEach((u, laneIdx) => {
+            const channels = this.laneChannels(page, laneIdx);
+            const pw = Math.max(200, Math.floor(u.bbox.width / devicePixelRatio));
+            const data = this._extractLaneData(buf, channels, xMin, xMax, pw);
+            const [yMin, yMax] = (!page.dynamicY && this.laneY.has(laneIdx))
+              ? this.laneY.get(laneIdx)
+              : this._autoYBoundsFromData(data);
+            if (!page.dynamicY && !this.laneY.has(laneIdx)) this.laneY.set(laneIdx, [yMin, yMax]);
+            u.batch(() => {
+              u.setData(data, false);
+              u.setScale('x', { min: xMin, max: xMax });
+              u.setScale('y', { min: yMin, max: yMax });
+            });
+            const el = this.laneEls[laneIdx];
+            this._updateNowBaseline(u, el, latestT, xMin, xMax);
+            this._renderMeasureCursors(u, el, laneIdx, buf, channels, xMin, xMax, yMin, yMax);
+            if (page.statsEnabled && page.statsLive && laneIdx === this.activeLaneIndex() && now - this.lastStatsEmitTs >= 200) {
+              this.lastStatsEmitTs = now;
+              this._statsCache = this._computeStats(page, laneIdx);
+            }
+            this._renderStatsOverlay(u, el, laneIdx, page, xMin, xMax);
+            this._renderTriggerOverlay(u, el, page, channels, xMin, xMax, yMin, yMax);
+            if (el?.hudPts) el.hudPts.textContent = `Pts: ${fmtPtsCount(buf.count)}`;
           });
-          const el = this.laneEls[laneIdx];
-          this._updateNowBaseline(u, el, latestT, xMin, xMax);
-          this._renderMeasureCursors(u, el, laneIdx, buf, channels, xMin, xMax, yMin, yMax);
-          if (page.statsEnabled && page.statsLive && laneIdx === this.activeLaneIndex() && now - this.lastStatsEmitTs >= 200) {
-            this.lastStatsEmitTs = now;
-            this._statsCache = this._computeStats(page, laneIdx);
-          }
-          this._renderStatsOverlay(u, el, laneIdx, page, xMin, xMax);
-          this._renderTriggerOverlay(u, el, page, channels, xMin, xMax, yMin, yMax);
-          if (el?.hudPts) el.hudPts.textContent = `Pts: ${fmtPtsCount(buf.count)}`;
-        });
 
-        this.framesRendered += 1;
-        this.dirty = false;
+          if (page.fft?.enabled && this.fftPlot && now - this.lastFftEmitTs >= 100) {
+            this.lastFftEmitTs = now;
+            this._updateFftPlot(page, buf);
+          }
+
+          this.framesRendered += 1;
+          this.dirty = false;
+        }
       }
 
       if (now - this.lastFpsTs >= 1000) {
@@ -2513,6 +3491,7 @@
         for (const el of this.laneEls) {
           if (el.hudFps) el.hudFps.textContent = `FPS: ${this.fpsValue.toFixed(1)}`;
         }
+        if (this.xyEl?.hudFps) this.xyEl.hudFps.textContent = `FPS: ${this.fpsValue.toFixed(1)}`;
       }
 
       this.rafId = requestAnimationFrame(this._tick);
@@ -2521,5 +3500,6 @@
 
   window.AxonScopeManager = AxonScopeManager;
   window.AxonTriggerEval = evaluateTriggerTransition;
+  window.AxonComputeFFT = computeFFT;
   window.axonFmtVal = fmtVal;
 })();

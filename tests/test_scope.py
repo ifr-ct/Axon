@@ -221,7 +221,7 @@ vm.runInNewContext(app.slice(app.indexOf('async function refreshSdkFiles('), app
                         self.assertIn(ui_marker, html)
                     with urlopen(base + '/scope.js', timeout=2) as resp:
                         scope_js = resp.read().decode('utf-8')
-                    for feature in ('AxonScopeManager', 'BroadcastChannel', 'wheel', 'contextmenu', 'setLaneCount', 'baselineRatio', 'cm-submenu', 'data-cm-ch-all', 'toggleAllOnLane', 'xCursors', 'yCursors', '_renderMeasureCursors', 'plotMode', 'statsEnabled', '_computeStats', 'copyPlotScreenshot', 'exportCurrentLaneCsv', 'armTrigger', 'updateTrigger', '_evalTriggerSample', '_renderTriggerOverlay', 'data-cm-trig-mode', 'AxonTriggerEval'):
+                    for feature in ('AxonScopeManager', 'BroadcastChannel', 'wheel', 'contextmenu', 'setLaneCount', 'baselineRatio', 'cm-submenu', 'data-cm-ch-all', 'toggleAllOnLane', 'xCursors', 'yCursors', '_renderMeasureCursors', 'plotMode', 'statsEnabled', '_computeStats', 'copyPlotScreenshot', 'exportCurrentLaneCsv', 'armTrigger', 'updateTrigger', '_evalTriggerSample', '_renderTriggerOverlay', 'data-cm-trig-mode', 'AxonTriggerEval', 'AxonComputeFFT', 'coordMode', 'xyXChannel', 'xyEqualAspect', '_renderXYPlot', '_updateFftPlot', 'data-cm-coord', 'data-cm-fft-size'):
                         self.assertIn(feature, scope_js)
                     marker = 'name="api-token" content="'
                     token = html.split(marker, 1)[1].split('"', 1)[0]
@@ -286,6 +286,68 @@ console.log('TRIGGER_OK');
 """
         proc = subprocess.run([node_bin, '-e', script], capture_output=True, text=True, check=True)
         self.assertIn('TRIGGER_OK', proc.stdout)
+
+    def test_fft_engine_accuracy(self):
+        node_bin = shutil.which('node')
+        if not node_bin:
+            self.skipTest('node not available for JS FFT unit check')
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync('web/scope.js', 'utf8');
+const ctx = { window: {}, document: { documentElement: { dataset: {} } }, performance: { now: () => 0 } };
+ctx.globalThis = ctx;
+vm.runInNewContext(code, ctx);
+const computeFFT = ctx.window.AxonComputeFFT;
+if (typeof computeFFT !== 'function') throw new Error('AxonComputeFFT missing');
+
+// Synthesize fs=1000Hz signal: 3.0 DC + 2.0*sin(2*pi*50*t) + 0.5*sin(2*pi*120*t)
+const fsHz = 1000;
+const N = 1024;
+const times = new Float64Array(N);
+const vals = new Float32Array(N);
+for (let i = 0; i < N; i += 1) {
+  const t = i / fsHz;
+  times[i] = t;
+  vals[i] = 3.0 + 2.0 * Math.sin(2 * Math.PI * 50 * t) + 0.5 * Math.sin(2 * Math.PI * 120 * t);
+}
+
+const lin = computeFFT(times, vals, { size: 1024, window: 'hann', scale: 'linear', removeDc: true });
+if (!lin) throw new Error('FFT returned null');
+if (Math.abs(lin.fs - 1000) > 1) throw new Error('bad fs: ' + lin.fs);
+if (Math.abs(lin.peakFreq - 50) > 1.2) throw new Error('bad peak freq: ' + lin.peakFreq);
+if (Math.abs(lin.peakMag - 2.0) > 0.15) throw new Error('bad peak mag: ' + lin.peakMag);
+
+const db = computeFFT(times, vals, { size: 1024, window: 'hann', scale: 'db', removeDc: true });
+const bin50 = Math.round(50 * N / fsHz);
+const bin120 = Math.round(120 * N / fsHz);
+const diffDb = db.mags[bin50] - db.mags[bin120];
+if (Math.abs(diffDb - 12.04) > 1.5) throw new Error('bad dB ratio: ' + diffDb);
+
+// NaN gap in first half should only FFT the contiguous tail without producing NaN
+const gapTimes = new Float64Array(300);
+const gapVals = new Float32Array(300);
+for (let i = 0; i < 300; i += 1) {
+  gapTimes[i] = i / 500;
+  gapVals[i] = i === 100 ? NaN : Math.sin(2 * Math.PI * 40 * gapTimes[i]);
+}
+const tail = computeFFT(gapTimes, gapVals, { size: 256, window: 'hann', scale: 'linear', removeDc: true });
+if (!tail || tail.n !== 128) throw new Error('expected 128-pt tail FFT, got ' + (tail && tail.n));
+if (tail.mags.some((v) => !Number.isFinite(v))) throw new Error('NaN in FFT output');
+
+// Kaiser manual beta & adaptive beta
+const kMan = computeFFT(times, vals, { size: 1024, window: 'kaiser', kaiserBeta: 8.6, scale: 'linear', removeDc: true });
+if (!kMan || Math.abs(kMan.peakFreq - 50) > 1.2 || Math.abs(kMan.peakMag - 2.0) > 0.15) throw new Error('bad kaiser manual');
+if (Math.abs(kMan.beta - 8.6) > 1e-6) throw new Error('bad kaiser beta: ' + kMan.beta);
+
+const kAuto1 = computeFFT(times, vals, { size: 1024, window: 'kaiser_auto', scale: 'linear', removeDc: true });
+if (!kAuto1 || !(kAuto1.beta >= 2 && kAuto1.beta <= 10)) throw new Error('bad kaiser_auto beta: ' + (kAuto1 && kAuto1.beta));
+const kAuto2 = computeFFT(times, vals, { size: 1024, window: 'kaiser_auto', scale: 'linear', removeDc: true, prevBeta: 4.0 });
+if (!kAuto2 || Math.abs(kAuto2.beta - (4.0 * 0.8 + kAuto1.beta * 0.2)) > 1e-6) throw new Error('bad kaiser EMA');
+console.log('FFT_OK');
+"""
+        proc = subprocess.run([node_bin, '-e', script], capture_output=True, text=True, check=True)
+        self.assertIn('FFT_OK', proc.stdout)
 
 
 if __name__ == '__main__':

@@ -1306,6 +1306,42 @@ p { font-size: 11.5px; line-height: 1.6; color: var(--text-secondary); margin: 0
   box-shadow: inset 2px 0 0 var(--accent-violet);
 }
 
+.scope-fft-cell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-top: 1.5px solid var(--accent-violet-border);
+  background: var(--bg-scope);
+  cursor: grab;
+}
+.scope-fft-tag {
+  color: var(--accent-cyan);
+  border-color: var(--accent-cyan-border);
+}
+.scope-fft-hud {
+  font-size: 9.5px;
+  color: var(--accent-lavender);
+}
+.scope-xy-cell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  cursor: grab;
+}
+.scope-xy-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.scope-xy-tag {
+  left: 62px;
+  color: var(--accent-lavender);
+}
+
 .scope-lane-tag {
   position: absolute;
   top: 5px;
