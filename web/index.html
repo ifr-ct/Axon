@@ -31,7 +31,7 @@
         <button class="nav" data-view="settings" title="协议设置" aria-label="协议设置"><i data-icon="settings"></i></button>
       </div>
       <button id="reload" class="nav bottom" title="重新加载固件" aria-label="重新加载固件"><i data-icon="reload"></i></button>
-      <div class="sidebar-caption">V2.0.2</div>
+      <div class="sidebar-caption">V2.1.0</div>
     </aside>
 
     <!-- Top Command & Footprint Bar -->
@@ -396,6 +396,34 @@
           </div>
           <button class="button" type="submit">保存协议配置 ↗</button>
         </form>
+
+        <section id="scope-extensions-card" class="settings-ext-card">
+          <div class="eyebrow">SCOPE EXTENSIONS</div>
+          <h3>示波器扩展功能</h3>
+          <p class="muted tiny">开启后才会显示在示波器右键菜单中，保持默认菜单简洁（光标设置始终显示）。切换即时生效。</p>
+          <div class="ext-toggle-grid">
+            <label class="ext-toggle-row">
+              <input type="checkbox" data-scope-ext="xy">
+              <span><strong>坐标模式 (YT / XY)</strong><small>相平面与二维闭环轨迹、1:1 等比例与常驻坐标轴</small></span>
+            </label>
+            <label class="ext-toggle-row">
+              <input type="checkbox" data-scope-ext="fft">
+              <span><strong>FFT 频谱分析</strong><small>实时频域子图、Kaiser 自适应/手动 β 窗与主峰标注</small></span>
+            </label>
+            <label class="ext-toggle-row">
+              <input type="checkbox" data-scope-ext="math">
+              <span><strong>虚拟通道 (Math)</strong><small>基于数学表达式的派生曲线（差值、模长、微分、低通）</small></span>
+            </label>
+            <label class="ext-toggle-row">
+              <input type="checkbox" data-scope-ext="stats">
+              <span><strong>数据统计 (STA)</strong><small>Shift 框选区间统计 Mean / RMS / Min / Max / P-P / StdDev</small></span>
+            </label>
+            <label class="ext-toggle-row">
+              <input type="checkbox" data-scope-ext="trigger">
+              <span><strong>边沿触发 (Trigger) &amp; 故障黑匣子</strong><small>Single/Normal/Auto 边沿触发、电平线拖拽与后端自动落盘</small></span>
+            </label>
+          </div>
+        </section>
       </section>
     </main>
   </div>

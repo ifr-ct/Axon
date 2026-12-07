@@ -246,6 +246,13 @@ function initScope() {
         else await api('scope_demo_start', { hz: 100 });
       } else if (act === 'toast' && payload) {
         toast(String(payload));
+      } else if (act === 'blackbox-config' && payload) {
+        const res = await api('blackbox_config', payload);
+        if (res?.blackbox) {
+          toast(res.blackbox.enabled
+            ? `后端黑匣子已启动 · 命中将自动保存至 ${res.blackbox.output_dir}`
+            : '后端黑匣子已停止');
+        }
       } else if (act === 'export-scope-csv' && payload) {
         try {
           const res = await request('scope_export_csv', { filename: payload.filename, content: payload.content });
@@ -393,8 +400,10 @@ function render() {
   renderFavorites(symbols);
   renderTree();
 
-  // Sync slots into multi-page scope manager BEFORE rendering slot rows so colors & active page flags match
+  // Sync slots, enum metadata & blackbox state into multi-page scope manager BEFORE rendering slot rows
   if (scopeInstance) {
+    scopeInstance.setSymbolMeta(symbols);
+    scopeInstance.setBlackboxState(state.blackbox);
     scopeInstance.setSlots(state.scope?.channels || [], state.scope?.generation);
     syncScopeStreamState();
   }
@@ -608,6 +617,12 @@ function setView(view) {
     $('#setting-max').value = state.settings.max_channels;
     $('#setting-ram').value = state.settings.ranges.map(([a, b]) => `${address(a)}-${address(b)}`).join('\n');
     if ($('#setting-csv-dir')) $('#setting-csv-dir').value = state.settings.csv_dir || '';
+    if (scopeInstance) {
+      const ext = scopeInstance.getExtensions();
+      document.querySelectorAll('[data-scope-ext]').forEach((cb) => {
+        cb.checked = !!ext[cb.dataset.scopeExt];
+      });
+    }
   }
   if (view === 'connections' && state) {
     populateConnectionForm();
@@ -959,6 +974,13 @@ $('#pick-csv-dir')?.addEventListener('click', async () => {
   } catch (error) {
     toast(error.message);
   }
+});
+
+document.querySelectorAll('[data-scope-ext]').forEach((cb) => {
+  cb.addEventListener('change', () => {
+    if (!scopeInstance) return;
+    scopeInstance.setExtensions({ [cb.dataset.scopeExt]: cb.checked });
+  });
 });
 
 $('#settings-form').onsubmit = async (e) => {

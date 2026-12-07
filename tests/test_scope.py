@@ -15,6 +15,7 @@ from telemetry.bridge import Bridge
 from telemetry.scope import FLAG_DISCONNECTED, FLAG_SNAPSHOT, SCOPE_MAGIC, ScopeHub
 from telemetry.storage import Storage
 from telemetry.stream import JUSTFLOAT_TAIL
+from telemetry.trigger import BlackboxRecorder
 
 
 def pack_justfloat(*values: float) -> bytes:
@@ -348,6 +349,90 @@ console.log('FFT_OK');
 """
         proc = subprocess.run([node_bin, '-e', script], capture_output=True, text=True, check=True)
         self.assertIn('FFT_OK', proc.stdout)
+
+    def test_blackbox_pre_post_trigger_and_disconnect_flush(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / 'bb'
+            bb = BlackboxRecorder(default_dir=out_dir, max_samples=500)
+            bb.configure_channels(['ch0', 'ch1'])
+            bb.configure(enabled=True, channel='ch0', edge='rising', level=5.0, hysteresis=0.5, pre_sec=1.0, post_sec=0.5, auto_rearm=False)
+
+            # Pre-trigger samples (0.0s .. 0.4s)
+            bb.feed(pack_justfloat(1.0, 10.0), now_sec=0.0)
+            bb.feed(pack_justfloat(2.0, 20.0), now_sec=0.2)
+            # Trigger hit at 0.5s
+            bb.feed(pack_justfloat(6.0, 60.0), now_sec=0.5)
+            self.assertEqual(bb.state()['state'], 'capturing')
+            # Post-trigger samples until >= 1.0s
+            bb.feed(pack_justfloat(7.0, 70.0), now_sec=0.8)
+            bb.feed(pack_justfloat(8.0, 80.0), now_sec=1.05)
+
+            st = bb.state()
+            self.assertEqual(st['state'], 'saved')
+            self.assertEqual(st['triggered_count'], 1)
+            saved = Path(st['last_file'])
+            self.assertTrue(saved.is_file())
+            text = saved.read_text(encoding='utf-8-sig')
+            self.assertIn('t_ms,CH0_ch0,CH1_ch1', text)
+            self.assertIn(',1,10', text)
+            self.assertIn(',8,80', text)
+
+            # Mid-capture disconnect flushes partial fault capture immediately
+            bb.configure(enabled=True, auto_rearm=True)
+            bb.feed(pack_justfloat(0.0, 0.0), now_sec=2.0)
+            bb.feed(pack_justfloat(9.0, 90.0), now_sec=2.1)
+            self.assertEqual(bb.state()['state'], 'capturing')
+            bb.notify_disconnect('unplugged')
+            self.assertEqual(bb.state()['triggered_count'], 2)
+            self.assertEqual(bb.state()['state'], 'armed')
+
+    def test_math_channel_compiler_and_enum_demo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = Bridge(Storage(Path(tmp) / 'workspace.axon'))
+            try:
+                snap = bridge.call('demo')
+                state_sym = next(s for s in snap['firmware']['symbols'] if s['path'] == 'g_system.state')
+                self.assertEqual(state_sym.get('enum_map', {}).get('1'), 'STAND')
+                self.assertIn('blackbox', snap)
+            finally:
+                bridge.close()
+
+        node_bin = shutil.which('node')
+        if not node_bin:
+            self.skipTest('node not available for JS math unit check')
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync('web/scope.js', 'utf8');
+const ctx = { window: {}, document: { documentElement: { dataset: {} } }, performance: { now: () => 0 } };
+ctx.globalThis = ctx;
+vm.runInNewContext(code, ctx);
+const compile = ctx.window.AxonCompileMath;
+if (typeof compile !== 'function') throw new Error('AxonCompileMath missing');
+
+const c1 = compile('sqrt(CH0^2 + CH1^2) - 1');
+const v1 = c1.fn([3, 4], 0.01, []);
+if (Math.abs(v1 - 4.0) > 1e-6) throw new Error('bad arithmetic: ' + v1);
+
+const cDiff = compile('diff(CH0)');
+const sDiff = new Array(cDiff.stateSize).fill(NaN);
+cDiff.fn([1.0], 0.01, sDiff);
+const dv = cDiff.fn([1.5], 0.01, sDiff);
+if (Math.abs(dv - 50.0) > 1e-5) throw new Error('bad diff: ' + dv);
+
+const cLpf = compile('lpf(CH0, 0.5)');
+const sLpf = new Array(cLpf.stateSize).fill(NaN);
+cLpf.fn([0.0], 0.01, sLpf);
+const lv = cLpf.fn([10.0], 0.01, sLpf);
+if (Math.abs(lv - 5.0) > 1e-6) throw new Error('bad lpf: ' + lv);
+
+let threw = false;
+try { compile('process.exit(1)'); } catch { threw = true; }
+if (!threw) throw new Error('unsafe identifier should throw');
+console.log('MATH_OK');
+"""
+        proc = subprocess.run([node_bin, '-e', script], capture_output=True, text=True, check=True)
+        self.assertIn('MATH_OK', proc.stdout)
 
 
 if __name__ == '__main__':

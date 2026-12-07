@@ -10,6 +10,8 @@
   const SCOPE_MAGIC = 0x43535841; // 'AXSC'
   const FLAG_SNAPSHOT = 1;
   const STORAGE_KEY = 'axon-scope-pages-v2';
+  const EXT_STORAGE_KEY = 'axon-scope-extensions-v1';
+  const DEFAULT_EXTENSIONS = { xy: false, fft: false, math: false, stats: false, trigger: false };
 
   const TRACE_COLORS_DARK = [
     '#AF50FF', '#22D3EE', '#2DD4BF', '#F59E0B',
@@ -32,6 +34,7 @@
     trigger: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/>',
     fft: '<path d="M3 19h18M6 19v-5m4 5V7m4 12v-9m4 9v-3"/>',
     xy: '<path d="M4 20V4m0 16h16"/><circle cx="12" cy="11" r="5"/>',
+    math: '<path d="M4 7h6M7 4v6M14 7h6M4 17h6M14 15l6 4M20 15l-6 4"/>',
     plotmode: '<path d="M3 17l5-6 4 3 6-8"/><circle cx="8" cy="11" r="1.5"/><circle cx="12" cy="14" r="1.5"/><circle cx="18" cy="6" r="1.5"/>',
     stats: '<path d="M4 20V10m5 10V4m5 16v-8m5 8v-5"/>',
     save: '<path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/>',
@@ -296,6 +299,160 @@
     return { freqs, mags, fs, n, peakFreq, peakMag: Number.isFinite(peakMag) ? peakMag : 0, beta };
   }
 
+  function compileMathExpr(rawExpr) {
+    const src = String(rawExpr || '').trim();
+    if (!src) throw new Error('表达式不能为空');
+    const tokens = [];
+    let i = 0;
+    while (i < src.length) {
+      const ch = src[i];
+      if (/\s/.test(ch)) { i += 1; continue; }
+      if (/[0-9.]/.test(ch)) {
+        let j = i;
+        while (j < src.length && /[0-9.]/.test(src[j])) j += 1;
+        if (j < src.length && (src[j] === 'e' || src[j] === 'E')) {
+          j += 1;
+          if (src[j] === '+' || src[j] === '-') j += 1;
+          while (j < src.length && /[0-9]/.test(src[j])) j += 1;
+        }
+        const num = Number(src.slice(i, j));
+        if (!Number.isFinite(num)) throw new Error(`无效数字: ${src.slice(i, j)}`);
+        tokens.push({ t: 'num', v: num });
+        i = j;
+        continue;
+      }
+      if (/[a-zA-Z_]/.test(ch)) {
+        let j = i;
+        while (j < src.length && /[a-zA-Z0-9_]/.test(src[j])) j += 1;
+        tokens.push({ t: 'id', v: src.slice(i, j) });
+        i = j;
+        continue;
+      }
+      if ('+-*/^(),'.includes(ch)) {
+        tokens.push({ t: 'op', v: ch });
+        i += 1;
+        continue;
+      }
+      throw new Error(`不支持的字符: ${ch}`);
+    }
+
+    let pos = 0;
+    let stateSlotCount = 0;
+    const peek = () => tokens[pos] || null;
+    const take = () => tokens[pos++] || null;
+
+    function parseExpr() {
+      let left = parseTerm();
+      while (peek()?.t === 'op' && (peek().v === '+' || peek().v === '-')) {
+        const op = take().v;
+        const right = parseTerm();
+        const l = left;
+        left = op === '+' ? (c, dt, s) => l(c, dt, s) + right(c, dt, s) : (c, dt, s) => l(c, dt, s) - right(c, dt, s);
+      }
+      return left;
+    }
+
+    function parseTerm() {
+      let left = parsePow();
+      while (peek()?.t === 'op' && (peek().v === '*' || peek().v === '/')) {
+        const op = take().v;
+        const right = parsePow();
+        const l = left;
+        left = op === '*' ? (c, dt, s) => l(c, dt, s) * right(c, dt, s) : (c, dt, s) => l(c, dt, s) / right(c, dt, s);
+      }
+      return left;
+    }
+
+    function parsePow() {
+      let base = parseUnary();
+      if (peek()?.t === 'op' && peek().v === '^') {
+        take();
+        const exp = parsePow();
+        const b = base;
+        base = (c, dt, s) => Math.pow(b(c, dt, s), exp(c, dt, s));
+      }
+      return base;
+    }
+
+    function parseUnary() {
+      if (peek()?.t === 'op' && (peek().v === '+' || peek().v === '-')) {
+        const op = take().v;
+        const inner = parseUnary();
+        return op === '-' ? (c, dt, s) => -inner(c, dt, s) : inner;
+      }
+      return parsePrimary();
+    }
+
+    function parsePrimary() {
+      const tok = take();
+      if (!tok) throw new Error('表达式不完整');
+      if (tok.t === 'num') return () => tok.v;
+      if (tok.t === 'op' && tok.v === '(') {
+        const inner = parseExpr();
+        if (take()?.v !== ')') throw new Error('缺少右括号 )');
+        return inner;
+      }
+      if (tok.t === 'id') {
+        const lower = tok.v.toLowerCase();
+        if (lower === 'pi') return () => Math.PI;
+        const chMatch = /^ch(\d+)$/i.exec(tok.v);
+        if (chMatch) {
+          const idx = Number(chMatch[1]);
+          return (c) => (idx < c.length ? c[idx] : NaN);
+        }
+        if (peek()?.t === 'op' && peek().v === '(') {
+          take();
+          const args = [];
+          if (!(peek()?.t === 'op' && peek().v === ')')) {
+            args.push(parseExpr());
+            while (peek()?.t === 'op' && peek().v === ',') {
+              take();
+              args.push(parseExpr());
+            }
+          }
+          if (take()?.v !== ')') throw new Error(`函数 ${tok.v} 缺少右括号`);
+          if (lower === 'abs' && args.length === 1) return (c, dt, s) => Math.abs(args[0](c, dt, s));
+          if (lower === 'sqrt' && args.length === 1) return (c, dt, s) => Math.sqrt(args[0](c, dt, s));
+          if (lower === 'sin' && args.length === 1) return (c, dt, s) => Math.sin(args[0](c, dt, s));
+          if (lower === 'cos' && args.length === 1) return (c, dt, s) => Math.cos(args[0](c, dt, s));
+          if (lower === 'tan' && args.length === 1) return (c, dt, s) => Math.tan(args[0](c, dt, s));
+          if (lower === 'atan2' && args.length === 2) return (c, dt, s) => Math.atan2(args[0](c, dt, s), args[1](c, dt, s));
+          if (lower === 'min' && args.length >= 2) return (c, dt, s) => Math.min(...args.map((a) => a(c, dt, s)));
+          if (lower === 'max' && args.length >= 2) return (c, dt, s) => Math.max(...args.map((a) => a(c, dt, s)));
+          if (lower === 'clamp' && args.length === 3) return (c, dt, s) => Math.min(args[2](c, dt, s), Math.max(args[1](c, dt, s), args[0](c, dt, s)));
+          if (lower === 'diff' && args.length === 1) {
+            const slot = stateSlotCount++;
+            return (c, dt, s) => {
+              const v = args[0](c, dt, s);
+              const prev = s[slot];
+              s[slot] = v;
+              if (!Number.isFinite(prev) || !Number.isFinite(v) || !(dt > 1e-9)) return 0;
+              return (v - prev) / dt;
+            };
+          }
+          if (lower === 'lpf' && args.length === 2) {
+            const slot = stateSlotCount++;
+            return (c, dt, s) => {
+              const v = args[0](c, dt, s);
+              const a = Math.min(1, Math.max(0.001, args[1](c, dt, s)));
+              const prev = s[slot];
+              const next = Number.isFinite(prev) && Number.isFinite(v) ? prev + a * (v - prev) : v;
+              s[slot] = next;
+              return next;
+            };
+          }
+          throw new Error(`未知函数或参数个数错误: ${tok.v}`);
+        }
+        throw new Error(`未知标识符: ${tok.v}（通道请用 CH0, CH1...）`);
+      }
+      throw new Error(`意外的符号: ${tok.v}`);
+    }
+
+    const fn = parseExpr();
+    if (pos < tokens.length) throw new Error(`多余的符号: ${tokens[pos].v}`);
+    return { fn, stateSize: stateSlotCount };
+  }
+
   function defaultPageConfig(index, slots = [], autoPopulate = false) {
     return {
       id: `page-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -320,6 +477,7 @@
       statsRange: null,      // [t0, t1] in seconds
       trigger: defaultTriggerConfig(),
       fft: defaultFftConfig(),
+      mathChannels: [],      // [{ id, name, expr }]
       showSidebar: true,     // Right-side collapsible read-only legend & live value panel
     };
   }
@@ -420,8 +578,12 @@
       this.onAction = opts.onAction || (() => {});
 
       this.slots = [];
+      this.symbolMeta = new Map();
+      this.blackboxState = null;
       this.latestValues = new Map();
+      this._mathRuntime = new Map();
       this.pages = [];
+      this.extensions = this._loadExtensions();
       this.buffers = new Map();
       this.activePageId = null;
 
@@ -486,7 +648,73 @@
     colorForSlot(path) {
       const pal = this.palette();
       const idx = this.slots.indexOf(path);
-      return pal[(idx >= 0 ? idx : 0) % pal.length];
+      if (idx >= 0) return pal[idx % pal.length];
+      if (String(path).startsWith('math:')) {
+        const p = this.activePage();
+        const mIdx = (p?.mathChannels || []).findIndex((m) => `math:${m.id}` === path);
+        return pal[(this.slots.length + Math.max(0, mIdx)) % pal.length];
+      }
+      return pal[0];
+    }
+
+    setSymbolMeta(symbols) {
+      this.symbolMeta.clear();
+      if (Array.isArray(symbols)) {
+        for (const s of symbols) {
+          if (s?.path) this.symbolMeta.set(s.path, { type: s.type, enum_map: s.enum_map || null });
+        }
+      }
+      this._renderRightSidebar();
+    }
+
+    setBlackboxState(bb) {
+      this.blackboxState = bb || null;
+    }
+
+    formatChannelValue(path, v) {
+      if (v == null || !Number.isFinite(v)) return '—';
+      const meta = this.symbolMeta.get(path);
+      if (meta?.enum_map) {
+        const key = String(Math.round(v));
+        if (Object.prototype.hasOwnProperty.call(meta.enum_map, key)) {
+          return `${meta.enum_map[key]} (${key})`;
+        }
+      }
+      return fmtVal(v);
+    }
+
+    formatChannelTooltip(path, v) {
+      if (String(path).startsWith('math:')) {
+        const p = this.activePage();
+        const mc = (p?.mathChannels || []).find((m) => `math:${m.id}` === path);
+        return mc ? `${mc.name} = ${mc.expr}` : path;
+      }
+      const meta = this.symbolMeta.get(path);
+      if (meta && Number.isFinite(v) && ['int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32'].includes(meta.type)) {
+        const iv = Math.round(v) >>> 0;
+        const bits = [];
+        for (let b = 0; b < 32; b += 1) {
+          if ((iv >>> b) & 1) bits.push(b);
+        }
+        const bitTxt = bits.length ? `bits[${bits.slice(0, 8).join(',')}${bits.length > 8 ? ',…' : ''}]` : 'bits[]';
+        return `${path} · 0x${iv.toString(16).toUpperCase()} · ${bitTxt}`;
+      }
+      return path;
+    }
+
+    allChannelPaths(page = this.activePage()) {
+      const maths = (page?.mathChannels || []).map((m) => `math:${m.id}`);
+      return [...this.slots, ...maths];
+    }
+
+    channelShortLabel(page, path) {
+      if (String(path).startsWith('math:')) {
+        const list = page?.mathChannels || [];
+        const idx = list.findIndex((m) => `math:${m.id}` === path);
+        return idx >= 0 ? `M${idx} ${list[idx].name}` : path;
+      }
+      const idx = this.slots.indexOf(path);
+      return `CH${idx >= 0 ? idx : ''} ${String(path).split('.').pop()}`;
     }
 
     _themeColors() {
@@ -535,6 +763,9 @@
       ft.scale = ft.scale === 'db' ? 'db' : 'linear';
       ft.removeDc = ft.removeDc !== false;
       p.fft = ft;
+      p.mathChannels = Array.isArray(p.mathChannels)
+        ? p.mathChannels.filter((m) => m && typeof m.id === 'string' && typeof m.name === 'string' && typeof m.expr === 'string')
+        : [];
       return p;
     }
 
@@ -573,7 +804,49 @@
       }
     }
 
+    _loadExtensions() {
+      try {
+        const raw = localStorage.getItem(EXT_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            return {
+              xy: !!parsed.xy,
+              fft: !!parsed.fft,
+              math: !!parsed.math,
+              stats: !!parsed.stats,
+              trigger: !!parsed.trigger,
+            };
+          }
+        }
+      } catch {}
+      return { ...DEFAULT_EXTENSIONS };
+    }
+
+    getExtensions() {
+      return { ...this.extensions };
+    }
+
+    setExtensions(patch, broadcast = true) {
+      this.extensions = {
+        xy: patch.xy !== undefined ? !!patch.xy : this.extensions.xy,
+        fft: patch.fft !== undefined ? !!patch.fft : this.extensions.fft,
+        math: patch.math !== undefined ? !!patch.math : this.extensions.math,
+        stats: patch.stats !== undefined ? !!patch.stats : this.extensions.stats,
+        trigger: patch.trigger !== undefined ? !!patch.trigger : this.extensions.trigger,
+      };
+      try { localStorage.setItem(EXT_STORAGE_KEY, JSON.stringify(this.extensions)); } catch {}
+      if (broadcast && this.bc) {
+        this.bc.postMessage({ type: 'extensions-sync', payload: this.extensions });
+      }
+      return this.getExtensions();
+    }
+
     _handleBroadcast(msg) {
+      if (msg?.type === 'extensions-sync' && msg.payload) {
+        this.setExtensions(msg.payload, false);
+        return;
+      }
       if (!msg || msg.type !== 'pages-sync' || !msg.payload) return;
       const incoming = msg.payload;
       if (!Array.isArray(incoming.pages) || !incoming.pages.length) return;
@@ -726,8 +999,9 @@
       this.slots = next;
 
       for (const page of this.pages) {
+        const allowed = new Set(this.allChannelPaths(page));
         for (let i = 0; i < page.lanes.length; i += 1) {
-          page.lanes[i] = page.lanes[i].filter((c) => next.includes(c));
+          page.lanes[i] = page.lanes[i].filter((c) => allowed.has(c));
         }
         if (page._autoSeed && next.length && !page.lanes[0].length) {
           page.lanes[0] = [...next];
@@ -739,7 +1013,7 @@
           }
         }
         const buf = this.buffers.get(page.id);
-        if (buf) buf.ensureChannels(next);
+        if (buf) buf.ensureChannels(this.allChannelPaths(page));
       }
 
       this._savePages(true);
@@ -751,7 +1025,7 @@
 
     laneChannels(page, laneIdx) {
       const list = page?.lanes?.[laneIdx] || [];
-      return this.slots.filter((s) => list.includes(s));
+      return this.allChannelPaths(page).filter((s) => list.includes(s));
     }
 
     pageAllSelectedChannels(page = this.activePage()) {
@@ -760,7 +1034,7 @@
       for (const lane of page.lanes) {
         for (const ch of lane) union.add(ch);
       }
-      return this.slots.filter((s) => union.has(s));
+      return this.allChannelPaths(page).filter((s) => union.has(s));
     }
 
     isChannelOnActivePage(path) {
@@ -777,7 +1051,7 @@
 
     toggleChannelOnLane(path, laneIdx = this.activeLaneIndex()) {
       const p = this.activePage();
-      if (!p || !this.slots.includes(path)) return;
+      if (!p || !this.allChannelPaths(p).includes(path)) return;
       const lane = p.lanes[laneIdx];
       if (!lane) return;
       const idx = lane.indexOf(path);
@@ -796,17 +1070,116 @@
 
     toggleAllOnLane(laneIdx = this.activeLaneIndex()) {
       const p = this.activePage();
-      if (!p || !this.slots.length) return;
-      if (this.laneChannels(p, laneIdx).length === this.slots.length) {
+      const all = this.allChannelPaths(p);
+      if (!p || !all.length) return;
+      if (this.laneChannels(p, laneIdx).length === all.length) {
         p.lanes[laneIdx] = [];
       } else {
-        p.lanes[laneIdx] = [...this.slots];
+        p.lanes[laneIdx] = [...all];
       }
       this._savePages(true);
       this._rebuildPlots();
       this._renderRightSidebar();
       this.onPagesChange();
       this.dirty = true;
+    }
+
+    _getMathRuntime(mc) {
+      let rt = this._mathRuntime.get(mc.id);
+      if (!rt || rt.expr !== mc.expr) {
+        try {
+          const compiled = compileMathExpr(mc.expr);
+          rt = { expr: mc.expr, fn: compiled.fn, state: new Array(compiled.stateSize).fill(NaN), lastTime: NaN };
+        } catch {
+          rt = { expr: mc.expr, fn: null, state: [], lastTime: NaN };
+        }
+        this._mathRuntime.set(mc.id, rt);
+      }
+      return rt;
+    }
+
+    _recomputeMathForBuffer(page, buf) {
+      if (!page || !buf || !page.mathChannels?.length) return;
+      buf.ensureChannels(this.allChannelPaths(page));
+      const slotCols = this.slots.map((s) => buf.cols.get(s));
+      const scratch = new Float32Array(this.slots.length);
+      for (const mc of page.mathChannels) {
+        const mPath = `math:${mc.id}`;
+        const out = buf.cols.get(mPath);
+        if (!out) continue;
+        this._mathRuntime.delete(mc.id);
+        const rt = this._getMathRuntime(mc);
+        if (!rt.fn) { out.fill(NaN); continue; }
+        let lastVal = NaN;
+        for (let i = 0; i < buf.count; i += 1) {
+          const pos = buf.linearIndex(i);
+          const tSec = buf.times[pos];
+          const dt = Number.isFinite(rt.lastTime) ? (tSec - rt.lastTime) : 0;
+          rt.lastTime = tSec;
+          for (let c = 0; c < slotCols.length; c += 1) scratch[c] = slotCols[c] ? slotCols[c][pos] : NaN;
+          const v = rt.fn(scratch, dt, rt.state);
+          out[pos] = Number.isFinite(v) ? v : NaN;
+          if (Number.isFinite(v)) lastVal = v;
+        }
+        if (Number.isFinite(lastVal)) this.latestValues.set(mPath, lastVal);
+      }
+    }
+
+    addMathChannel(name, expr, laneIdx = this.activeLaneIndex()) {
+      const p = this.activePage();
+      if (!p) return;
+      compileMathExpr(expr);
+      const id = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+      const mc = { id, name: String(name || 'Math').trim().slice(0, 20), expr: String(expr).trim() };
+      p.mathChannels.push(mc);
+      const mPath = `math:${id}`;
+      const lane = p.lanes[laneIdx] || p.lanes[0];
+      if (lane && !lane.includes(mPath)) lane.push(mPath);
+      const buf = this.buffers.get(p.id);
+      if (buf) this._recomputeMathForBuffer(p, buf);
+      this._savePages(true);
+      this._rebuildPlots();
+      this._renderRightSidebar();
+      this.onPagesChange();
+      this.dirty = true;
+      this.onAction('toast', `已添加虚拟通道 ${mc.name} = ${mc.expr}`);
+    }
+
+    removeMathChannel(id) {
+      const p = this.activePage();
+      if (!p) return;
+      p.mathChannels = (p.mathChannels || []).filter((m) => m.id !== id);
+      const mPath = `math:${id}`;
+      for (const lane of p.lanes) {
+        const idx = lane.indexOf(mPath);
+        if (idx >= 0) lane.splice(idx, 1);
+      }
+      this._mathRuntime.delete(id);
+      this.latestValues.delete(mPath);
+      const buf = this.buffers.get(p.id);
+      if (buf) buf.ensureChannels(this.allChannelPaths(p));
+      this._savePages(true);
+      this._rebuildPlots();
+      this._renderRightSidebar();
+      this.onPagesChange();
+      this.dirty = true;
+    }
+
+    _promptAddMathChannel(laneIdx) {
+      const ans = window.prompt('输入虚拟通道（格式：名称 = 表达式，支持 CH0..CHn, +-*/^, abs, sqrt, sin, cos, diff, lpf）：', 'err = CH0 - CH1');
+      if (!ans || !ans.trim()) return;
+      let name = 'math';
+      let expr = ans.trim();
+      const eq = expr.indexOf('=');
+      if (eq > 0) {
+        name = expr.slice(0, eq).trim() || 'math';
+        expr = expr.slice(eq + 1).trim();
+      }
+      try {
+        this.addMathChannel(name, expr, laneIdx);
+      } catch (err) {
+        this.onAction('toast', `表达式错误：${err.message}`);
+      }
     }
 
     toggleAllOnActivePage() {
@@ -1075,20 +1448,20 @@
       }
       if (!show) return;
 
-      const list = this.slots.length ? this.slots : [];
+      const list = this.allChannelPaths(p);
       const activeSet = new Set(this.pageAllSelectedChannels(p));
       if (!list.length) {
         this.sidebarListEl.innerHTML = '<div class="sv-empty">暂无通道</div>';
         return;
       }
-      this.sidebarListEl.innerHTML = list.map((path, idx) => {
+      this.sidebarListEl.innerHTML = list.map((path) => {
         const color = this.colorForSlot(path);
         const onPage = activeSet.has(path);
-        const shortName = path.split('.').pop();
+        const label = this.channelShortLabel(p, path);
         const val = this.latestValues.get(path);
-        return `<div class="sv-row ${onPage ? '' : 'is-dim'}" title="${escHtml(path)}">
-          <span class="sv-name" style="color:${color}"><i class="sv-wave" style="background:${color}"></i><span>CH${idx} ${escHtml(shortName)}</span></span>
-          <span class="sv-val" style="color:${color}" data-sv-path="${escHtml(path)}">${escHtml(fmtVal(val))}</span>
+        return `<div class="sv-row ${onPage ? '' : 'is-dim'}" title="${escHtml(this.formatChannelTooltip(path, val))}" data-sv-row="${escHtml(path)}">
+          <span class="sv-name" style="color:${color}"><i class="sv-wave" style="background:${color}"></i><span>${escHtml(label)}</span></span>
+          <span class="sv-val" style="color:${color}" data-sv-path="${escHtml(path)}">${escHtml(this.formatChannelValue(path, val))}</span>
         </div>`;
       }).join('');
     }
@@ -1096,8 +1469,13 @@
     _updateSidebarValues() {
       if (!this.sidebarListEl || this.sidebarEl?.classList.contains('collapsed')) return;
       this.sidebarListEl.querySelectorAll('[data-sv-path]').forEach((el) => {
-        const v = this.latestValues.get(el.dataset.svPath);
-        if (v !== undefined) el.textContent = fmtVal(v);
+        const path = el.dataset.svPath;
+        const v = this.latestValues.get(path);
+        if (v !== undefined) {
+          el.textContent = this.formatChannelValue(path, v);
+          const row = el.closest('[data-sv-row]');
+          if (row) row.title = this.formatChannelTooltip(path, v);
+        }
       });
     }
 
@@ -1211,20 +1589,145 @@
       if (!p || !this.menuEl) return;
       const safeLane = Math.min(p.laneCount - 1, Math.max(0, laneIdx));
       const laneSelected = new Set(p.lanes[safeLane] || []);
-      const allSelected = this.slots.length > 0 && laneSelected.size >= this.slots.length;
+      const allChs = this.allChannelPaths(p);
+      const allSelected = allChs.length > 0 && laneSelected.size >= allChs.length;
       const ck = (cond) => `<span class="cm-ck">${cond ? '✓' : ''}</span>`;
       const rd = (cond) => `<span class="cm-ck">${cond ? '●' : '○'}</span>`;
 
-      const channelItems = this.slots.length
+      const channelItems = allChs.length
         ? `<button type="button" class="cm-all-btn ${allSelected ? 'is-all' : ''}" data-cm-ch-all="1">All</button><div class="cm-sep"></div>` +
-          this.slots.map((path, i) => {
+          allChs.map((path) => {
             const on = laneSelected.has(path);
             const col = this.colorForSlot(path);
-            return `<button type="button" data-cm-ch="${escHtml(path)}">${ck(on)}<i class="cm-dot" style="background:${col}"></i><span>CH${i} ${escHtml(path.split('.').pop())}</span></button>`;
+            return `<button type="button" data-cm-ch="${escHtml(path)}">${ck(on)}<i class="cm-dot" style="background:${col}"></i><span>${escHtml(this.channelShortLabel(p, path))}</span></button>`;
           }).join('')
         : '<div class="cm-empty">请先在左栏添加通道</div>';
 
       const subCls = (key) => `cm-item has-sub${activeSub === key ? ' is-open' : ''}`;
+      const ext = this.extensions || DEFAULT_EXTENSIONS;
+
+      const coordMenuHtml = ext.xy ? `
+          <div class="${subCls('coord')}" data-cm-sub="coord">
+            ${menuSvg('xy')}<span>坐标模式 (${p.coordMode.toUpperCase()})</span><i class="cm-arrow">›</i>
+            <div class="cm-submenu">
+              <button type="button" data-cm-coord="yt">${rd(p.coordMode === 'yt')}YT 时域图</button>
+              <button type="button" data-cm-coord="xy">${rd(p.coordMode === 'xy')}XY 相图 / 轨迹</button>
+              <div class="cm-sep"></div>
+              <button type="button" data-cm="toggle-xy-aspect">${ck(p.xyEqualAspect)}<span>XY 等比例锁定 (1:1)</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">XY 模式 X 通道源</div>
+              ${(this.pageAllSelectedChannels(p).length
+                ? this.pageAllSelectedChannels(p).map((pth) => {
+                    const chIdx = this.slots.indexOf(pth);
+                    const activeX = this._resolveXyXChannel(p);
+                    return `<button type="button" data-cm-xy-x="${escHtml(pth)}">${rd(activeX === pth)}<i class="cm-dot" style="background:${this.colorForSlot(pth)}"></i><span>CH${chIdx} ${escHtml(pth.split('.').pop())}</span></button>`;
+                  }).join('')
+                : '<div class="cm-empty">请先添加通道</div>')}
+            </div>
+          </div>` : '';
+
+      const fftMenuHtml = ext.fft ? `
+          <div class="${subCls('fft')}" data-cm-sub="fft">
+            ${menuSvg('fft')}<span>FFT 频谱分析</span><i class="cm-arrow">›</i>
+            <div class="cm-submenu">
+              <button type="button" data-cm="toggle-fft">${ck(p.fft.enabled)}<span>${p.fft.enabled ? '隐藏 FFT 频谱图' : '显示 FFT 频谱图'}</span></button>
+              <button type="button" data-cm="toggle-fft-dc">${ck(p.fft.removeDc)}<span>去除直流分量 (Remove DC)</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">FFT 点数</div>
+              ${[256, 512, 1024, 2048, 4096].map((sz) => `<button type="button" data-cm-fft-size="${sz}">${rd(p.fft.size === sz)}${sz} 点</button>`).join('')}
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">窗函数</div>
+              ${[['kaiser_auto', 'Kaiser (自适应 β)'], ['hann', 'Hann (汉宁窗)'], ['hamming', 'Hamming (海明窗)'], ['blackman', 'Blackman'], ['rect', 'Rect (矩形窗)']].map(([w, lbl]) =>
+                `<button type="button" data-cm-fft-win="${w}">${rd(p.fft.window === w)}${lbl}</button>`
+              ).join('')}
+              <button type="button" data-cm="fft-kaiser-beta">${rd(p.fft.window === 'kaiser')}<span>Kaiser 手动 β (${Number(p.fft.kaiserBeta ?? 5).toFixed(1)})…</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">纵轴刻度</div>
+              <button type="button" data-cm-fft-scale="linear">${rd(p.fft.scale === 'linear')}线性幅值 (Linear)</button>
+              <button type="button" data-cm-fft-scale="db">${rd(p.fft.scale === 'db')}分贝 (dB)</button>
+            </div>
+          </div>` : '';
+
+      const mathMenuHtml = ext.math ? `
+          <div class="${subCls('math')}" data-cm-sub="math">
+            ${menuSvg('math')}<span>虚拟通道 (Math)</span><i class="cm-arrow">›</i>
+            <div class="cm-submenu">
+              <button type="button" data-cm="math-add">${ck(false)}<span>＋ 新建数学表达式通道…</span></button>
+              ${(p.mathChannels?.length
+                ? '<div class="cm-sep"></div>' + p.mathChannels.map((m, mi) =>
+                    `<button type="button" data-cm-math-del="${escHtml(m.id)}" title="${escHtml(m.expr)}"><span>× 删除 M${mi} ${escHtml(m.name)} (${escHtml(m.expr.slice(0, 14))})</span></button>`
+                  ).join('')
+                : '')}
+            </div>
+          </div>` : '';
+
+      const statsMenuHtml = ext.stats ? `
+          <div class="${subCls('stats')}" data-cm-sub="stats">
+            ${menuSvg('stats')}<span>数据统计 (STA)</span><i class="cm-arrow">›</i>
+            <div class="cm-submenu">
+              <div class="cm-sub-head">Shift + 左键拖动框选/移动统计区</div>
+              <button type="button" data-cm="toggle-stats">${ck(p.statsEnabled)}<span>${p.statsEnabled ? '隐藏统计看板' : '显示统计看板'}</span></button>
+              <button type="button" data-cm="toggle-stats-live">${ck(p.statsLive)}<span>实时更新看板 (≤5Hz)</span></button>
+              <button type="button" data-cm="refresh-stats">${ck(false)}<span>立即刷新统计</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">统计通道</div>
+              ${(this.laneChannels(p, safeLane).length
+                ? this.laneChannels(p, safeLane).map((pth) => {
+                    const chIdx = this.slots.indexOf(pth);
+                    const activeCh = (p.statsChannel && this.laneChannels(p, safeLane).includes(p.statsChannel))
+                      ? p.statsChannel
+                      : this.laneChannels(p, safeLane)[0];
+                    return `<button type="button" data-cm-stach="${escHtml(pth)}">${rd(activeCh === pth)}<i class="cm-dot" style="background:${this.colorForSlot(pth)}"></i><span>CH${chIdx} ${escHtml(pth.split('.').pop())}</span></button>`;
+                  }).join('')
+                : '<div class="cm-empty">本栏暂无通道</div>')}
+            </div>
+          </div>` : '';
+
+      const triggerMenuHtml = ext.trigger ? `
+          <div class="${subCls('trigger')}" data-cm-sub="trigger">
+            ${menuSvg('trigger')}<span>边沿触发 (Trigger)</span><i class="cm-arrow">›</i>
+            <div class="cm-submenu">
+              <button type="button" data-cm="toggle-trig">${ck(p.trigger.enabled)}<span>开启边沿条件触发</span></button>
+              <button type="button" data-cm="rearm-trig">${ck(false)}<span>重新待机触发 (Re-Arm)</span><kbd>T</kbd></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">触发模式</div>
+              <button type="button" data-cm-trig-mode="single">${rd(p.trigger.mode === 'single')}单次 (Single · 抓拍冻结)</button>
+              <button type="button" data-cm-trig-mode="normal">${rd(p.trigger.mode === 'normal')}常规 (Normal · 稳态锁定)</button>
+              <button type="button" data-cm-trig-mode="auto">${rd(p.trigger.mode === 'auto')}自动 (Auto · 超时滚屏)</button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">触发边沿</div>
+              <button type="button" data-cm-trig-edge="rising">${rd(p.trigger.edge === 'rising')}上升沿 (↑ Rising)</button>
+              <button type="button" data-cm-trig-edge="falling">${rd(p.trigger.edge === 'falling')}下降沿 (↓ Falling)</button>
+              <button type="button" data-cm-trig-edge="both">${rd(p.trigger.edge === 'both')}双边沿 (↕ Both)</button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">电平 (${fmtVal(p.trigger.level)}) · 拖拽画布橙线可调</div>
+              <button type="button" data-cm="trig-level-input">${ck(false)}<span>手动输入触发电平…</span></button>
+              <button type="button" data-cm="trig-level-cur">${ck(false)}<span>设为触发源当前值</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">预触发位置 (Pre-Trigger)</div>
+              ${[[0.1, '10%'], [0.2, '20% (默认)'], [0.3, '30%'], [0.5, '50% (居中)']].map(([r, lbl]) =>
+                `<button type="button" data-cm-trig-pre="${r}">${rd(Math.abs(p.trigger.preRatio - r) < 0.01)}${lbl}</button>`
+              ).join('')}
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">迟滞抗噪 (Hysteresis: ${p.trigger.hysteresis})</div>
+              ${[0, 0.01, 0.05].map((h) =>
+                `<button type="button" data-cm-trig-hyst="${h}">${rd(Math.abs(p.trigger.hysteresis - h) < 1e-6)}${h === 0 ? '关闭 (0)' : `±${h}`}</button>`
+              ).join('')}
+              <button type="button" data-cm="trig-hyst-input">${ck(![0, 0.01, 0.05].some((h) => Math.abs(p.trigger.hysteresis - h) < 1e-6))}<span>自定义迟滞…</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">后端故障黑匣子 (P2 · 自动落盘 CSV)</div>
+              <button type="button" data-cm="toggle-blackbox">${ck(!!this.blackboxState?.enabled)}<span>${this.blackboxState?.enabled ? `停止黑匣子 (已落盘 ${this.blackboxState.triggered_count || 0} 次)` : '按当前条件开启黑匣子 (±5s)'}</span></button>
+              <div class="cm-sep"></div>
+              <div class="cm-sub-head">触发源通道</div>
+              ${(this.pageAllSelectedChannels(p).length
+                ? this.pageAllSelectedChannels(p).map((pth) => {
+                    const chIdx = this.slots.indexOf(pth);
+                    const activeSrc = this._resolveTriggerChannel(p);
+                    return `<button type="button" data-cm-trig-ch="${escHtml(pth)}">${rd(activeSrc === pth)}<i class="cm-dot" style="background:${this.colorForSlot(pth)}"></i><span>CH${chIdx} ${escHtml(pth.split('.').pop())}</span></button>`;
+                  }).join('')
+                : '<div class="cm-empty">请先添加通道</div>')}
+            </div>
+          </div>` : '';
 
       this.menuEl.innerHTML = `
         <div class="cm-group">
@@ -1286,44 +1789,9 @@
               <button type="button" data-cm-plot="line_points">${rd(p.plotMode === 'line_points')}点线图 (Line+Pts)</button>
             </div>
           </div>
-          <div class="${subCls('coord')}" data-cm-sub="coord">
-            ${menuSvg('xy')}<span>坐标模式 (${p.coordMode.toUpperCase()})</span><i class="cm-arrow">›</i>
-            <div class="cm-submenu">
-              <button type="button" data-cm-coord="yt">${rd(p.coordMode === 'yt')}YT 时域图</button>
-              <button type="button" data-cm-coord="xy">${rd(p.coordMode === 'xy')}XY 相图 / 轨迹</button>
-              <div class="cm-sep"></div>
-              <button type="button" data-cm="toggle-xy-aspect">${ck(p.xyEqualAspect)}<span>XY 等比例锁定 (1:1)</span></button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">XY 模式 X 通道源</div>
-              ${(this.pageAllSelectedChannels(p).length
-                ? this.pageAllSelectedChannels(p).map((pth) => {
-                    const chIdx = this.slots.indexOf(pth);
-                    const activeX = this._resolveXyXChannel(p);
-                    return `<button type="button" data-cm-xy-x="${escHtml(pth)}">${rd(activeX === pth)}<i class="cm-dot" style="background:${this.colorForSlot(pth)}"></i><span>CH${chIdx} ${escHtml(pth.split('.').pop())}</span></button>`;
-                  }).join('')
-                : '<div class="cm-empty">请先添加通道</div>')}
-            </div>
-          </div>
-          <div class="${subCls('fft')}" data-cm-sub="fft">
-            ${menuSvg('fft')}<span>FFT 频谱分析</span><i class="cm-arrow">›</i>
-            <div class="cm-submenu">
-              <button type="button" data-cm="toggle-fft">${ck(p.fft.enabled)}<span>${p.fft.enabled ? '隐藏 FFT 频谱图' : '显示 FFT 频谱图'}</span></button>
-              <button type="button" data-cm="toggle-fft-dc">${ck(p.fft.removeDc)}<span>去除直流分量 (Remove DC)</span></button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">FFT 点数</div>
-              ${[256, 512, 1024, 2048, 4096].map((sz) => `<button type="button" data-cm-fft-size="${sz}">${rd(p.fft.size === sz)}${sz} 点</button>`).join('')}
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">窗函数</div>
-              ${[['kaiser_auto', 'Kaiser (自适应 β)'], ['hann', 'Hann (汉宁窗)'], ['hamming', 'Hamming (海明窗)'], ['blackman', 'Blackman'], ['rect', 'Rect (矩形窗)']].map(([w, lbl]) =>
-                `<button type="button" data-cm-fft-win="${w}">${rd(p.fft.window === w)}${lbl}</button>`
-              ).join('')}
-              <button type="button" data-cm="fft-kaiser-beta">${rd(p.fft.window === 'kaiser')}<span>Kaiser 手动 β (${Number(p.fft.kaiserBeta ?? 5).toFixed(1)})…</span></button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">纵轴刻度</div>
-              <button type="button" data-cm-fft-scale="linear">${rd(p.fft.scale === 'linear')}线性幅值 (Linear)</button>
-              <button type="button" data-cm-fft-scale="db">${rd(p.fft.scale === 'db')}分贝 (dB)</button>
-            </div>
-          </div>
+          ${coordMenuHtml}
+          ${fftMenuHtml}
+          ${mathMenuHtml}
           <div class="${subCls('cursor')}" data-cm-sub="cursor">
             ${menuSvg('cursor')}<span>光标设置</span><i class="cm-arrow">›</i>
             <div class="cm-submenu">
@@ -1334,67 +1802,8 @@
               <button type="button" data-cm="clear-cursors">${ck(false)}<span>清除全部光标</span></button>
             </div>
           </div>
-          <div class="${subCls('stats')}" data-cm-sub="stats">
-            ${menuSvg('stats')}<span>数据统计 (STA)</span><i class="cm-arrow">›</i>
-            <div class="cm-submenu">
-              <div class="cm-sub-head">Shift + 左键拖动框选/移动统计区</div>
-              <button type="button" data-cm="toggle-stats">${ck(p.statsEnabled)}<span>${p.statsEnabled ? '隐藏统计看板' : '显示统计看板'}</span></button>
-              <button type="button" data-cm="toggle-stats-live">${ck(p.statsLive)}<span>实时更新看板 (≤5Hz)</span></button>
-              <button type="button" data-cm="refresh-stats">${ck(false)}<span>立即刷新统计</span></button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">统计通道</div>
-              ${(this.laneChannels(p, safeLane).length
-                ? this.laneChannels(p, safeLane).map((pth) => {
-                    const chIdx = this.slots.indexOf(pth);
-                    const activeCh = (p.statsChannel && this.laneChannels(p, safeLane).includes(p.statsChannel))
-                      ? p.statsChannel
-                      : this.laneChannels(p, safeLane)[0];
-                    return `<button type="button" data-cm-stach="${escHtml(pth)}">${rd(activeCh === pth)}<i class="cm-dot" style="background:${this.colorForSlot(pth)}"></i><span>CH${chIdx} ${escHtml(pth.split('.').pop())}</span></button>`;
-                  }).join('')
-                : '<div class="cm-empty">本栏暂无通道</div>')}
-            </div>
-          </div>
-          <div class="${subCls('trigger')}" data-cm-sub="trigger">
-            ${menuSvg('trigger')}<span>边沿触发 (Trigger)</span><i class="cm-arrow">›</i>
-            <div class="cm-submenu">
-              <button type="button" data-cm="toggle-trig">${ck(p.trigger.enabled)}<span>开启边沿条件触发</span></button>
-              <button type="button" data-cm="rearm-trig">${ck(false)}<span>重新待机触发 (Re-Arm)</span><kbd>T</kbd></button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">触发模式</div>
-              <button type="button" data-cm-trig-mode="single">${rd(p.trigger.mode === 'single')}单次 (Single · 抓拍冻结)</button>
-              <button type="button" data-cm-trig-mode="normal">${rd(p.trigger.mode === 'normal')}常规 (Normal · 稳态锁定)</button>
-              <button type="button" data-cm-trig-mode="auto">${rd(p.trigger.mode === 'auto')}自动 (Auto · 超时滚屏)</button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">触发边沿</div>
-              <button type="button" data-cm-trig-edge="rising">${rd(p.trigger.edge === 'rising')}上升沿 (↑ Rising)</button>
-              <button type="button" data-cm-trig-edge="falling">${rd(p.trigger.edge === 'falling')}下降沿 (↓ Falling)</button>
-              <button type="button" data-cm-trig-edge="both">${rd(p.trigger.edge === 'both')}双边沿 (↕ Both)</button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">电平 (${fmtVal(p.trigger.level)}) · 拖拽画布橙线可调</div>
-              <button type="button" data-cm="trig-level-input">${ck(false)}<span>手动输入触发电平…</span></button>
-              <button type="button" data-cm="trig-level-cur">${ck(false)}<span>设为触发源当前值</span></button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">预触发位置 (Pre-Trigger)</div>
-              ${[[0.1, '10%'], [0.2, '20% (默认)'], [0.3, '30%'], [0.5, '50% (居中)']].map(([r, lbl]) =>
-                `<button type="button" data-cm-trig-pre="${r}">${rd(Math.abs(p.trigger.preRatio - r) < 0.01)}${lbl}</button>`
-              ).join('')}
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">迟滞抗噪 (Hysteresis: ${p.trigger.hysteresis})</div>
-              ${[0, 0.01, 0.05].map((h) =>
-                `<button type="button" data-cm-trig-hyst="${h}">${rd(Math.abs(p.trigger.hysteresis - h) < 1e-6)}${h === 0 ? '关闭 (0)' : `±${h}`}</button>`
-              ).join('')}
-              <button type="button" data-cm="trig-hyst-input">${ck(![0, 0.01, 0.05].some((h) => Math.abs(p.trigger.hysteresis - h) < 1e-6))}<span>自定义迟滞…</span></button>
-              <div class="cm-sep"></div>
-              <div class="cm-sub-head">触发源通道</div>
-              ${(this.pageAllSelectedChannels(p).length
-                ? this.pageAllSelectedChannels(p).map((pth) => {
-                    const chIdx = this.slots.indexOf(pth);
-                    const activeSrc = this._resolveTriggerChannel(p);
-                    return `<button type="button" data-cm-trig-ch="${escHtml(pth)}">${rd(activeSrc === pth)}<i class="cm-dot" style="background:${this.colorForSlot(pth)}"></i><span>CH${chIdx} ${escHtml(pth.split('.').pop())}</span></button>`;
-                  }).join('')
-                : '<div class="cm-empty">请先添加通道</div>')}
-            </div>
-          </div>
+          ${statsMenuHtml}
+          ${triggerMenuHtml}
         </div>
         <div class="cm-sep"></div>
         <div class="cm-group">
@@ -1532,6 +1941,11 @@
           this._openContextMenu(left, top, safeLane, 'trigger');
           return;
         }
+        if (btn.dataset.cmMathDel) {
+          this.removeMathChannel(btn.dataset.cmMathDel);
+          this._openContextMenu(left, top, safeLane, 'math');
+          return;
+        }
 
         const act = btn.dataset.cm;
         if (act === 'manualy') {
@@ -1552,6 +1966,26 @@
         if (act === 'fft-kaiser-beta') {
           this.menuEl.classList.add('hidden');
           this._promptKaiserBeta();
+          return;
+        }
+        if (act === 'math-add') {
+          this.menuEl.classList.add('hidden');
+          this._promptAddMathChannel(safeLane);
+          return;
+        }
+        if (act === 'toggle-blackbox') {
+          const on = !this.blackboxState?.enabled;
+          this.onAction('blackbox-config', {
+            enabled: on,
+            channel: this._resolveTriggerChannel(p) || '',
+            edge: p.trigger.edge,
+            level: p.trigger.level,
+            hysteresis: p.trigger.hysteresis,
+            pre_sec: 5,
+            post_sec: 5,
+            auto_rearm: true,
+          });
+          this.menuEl.classList.add('hidden');
           return;
         }
         if (act === 'custom-lanes') {
@@ -1804,6 +2238,19 @@
                 if (b) {
                   if ((flags & FLAG_SNAPSHOT) && b.count > 0 && tSec <= b.times[b.linearIndex(b.count - 1)]) continue;
                   b.appendRow(tSec, this.slots, rowScratch);
+                  if (page.mathChannels?.length) {
+                    const lastPos = b.linearIndex(b.count - 1);
+                    for (const mc of page.mathChannels) {
+                      const mPath = `math:${mc.id}`;
+                      const rt = this._getMathRuntime(mc);
+                      const dt = Number.isFinite(rt.lastTime) ? (tSec - rt.lastTime) : 0;
+                      rt.lastTime = tSec;
+                      const mv = rt.fn ? rt.fn(rowScratch, dt, rt.state) : NaN;
+                      const arr = b.cols.get(mPath);
+                      if (arr) arr[lastPos] = Number.isFinite(mv) ? mv : NaN;
+                      if (Number.isFinite(mv)) this.latestValues.set(mPath, mv);
+                    }
+                  }
                   this._evalTriggerSample(page, b, tSec, this.slots, rowScratch);
                 }
               }
@@ -3168,13 +3615,13 @@
             const py = plotTop + (1 - (v - yMin) / (yMax - yMin)) * plotH;
             if (py < plotTop - 6 || py > plotTop + plotH + 6) return;
             const col = this.colorForSlot(pth);
-            const chNum = this.slots.indexOf(pth);
+            const chTag = this.channelShortLabel(this.activePage(), pth).split(' ')[0];
             let labelOffset = 0;
             while (usedLabelY.some((uy) => Math.abs(uy - (py + labelOffset)) < 12)) {
               labelOffset -= 13;
             }
             usedLabelY.push(py + labelOffset);
-            parts.push(`<div class="sc-tracer" style="left:${px}px;top:${py}px;color:${col}"><i class="sc-ring" style="border-color:${col}"></i><span style="transform:translateY(${labelOffset}px)">CH${chNum >= 0 ? chNum : ''}: ${fmtVal(v)}</span></div>`);
+            parts.push(`<div class="sc-tracer" style="left:${px}px;top:${py}px;color:${col}"><i class="sc-ring" style="border-color:${col}"></i><span style="transform:translateY(${labelOffset}px)">${escHtml(chTag)}: ${escHtml(this.formatChannelValue(pth, v))}</span></div>`);
           });
         }
       });
@@ -3557,5 +4004,6 @@
   window.AxonScopeManager = AxonScopeManager;
   window.AxonTriggerEval = evaluateTriggerTransition;
   window.AxonComputeFFT = computeFFT;
+  window.AxonCompileMath = compileMathExpr;
   window.axonFmtVal = fmtVal;
 })();

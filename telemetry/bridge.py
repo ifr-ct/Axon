@@ -12,6 +12,7 @@ from .onboarding import generate_prompt
 from .protocol import ChannelSlot, RAM_RANGES, in_ram
 from .recorder import CsvRecorder
 from .scope import ScopeHub
+from .trigger import BlackboxRecorder
 from .sdk_generator import (
     PRESERVE_EXISTING_FILES,
     build_sdk_zip,
@@ -48,6 +49,7 @@ class Bridge:
         self.manager = TransportManager()
         self.recorder = CsvRecorder(staging_dir=self.storage.directory / 'recordings')
         self.scope = ScopeHub()
+        self.blackbox = BlackboxRecorder(default_dir=self.storage.directory / 'blackbox')
         self.manager.set_stream_observers(on_data=self._on_transport_data, on_disconnect=self._on_transport_disconnect)
         self.serial_config = SerialConfig()
         self.tcp_config = TCPClientConfig()
@@ -191,10 +193,12 @@ class Bridge:
     def _on_transport_data(self, payload):
         self.recorder.feed(payload)
         self.scope.feed(payload)
+        self.blackbox.feed(payload)
 
     def _on_transport_disconnect(self, reason):
         self.recorder.notify_disconnect(f'设备连接已断开（{reason}）')
         self.scope.set_connected(False)
+        self.blackbox.notify_disconnect(reason)
 
     def _start_parse(self, path, is_reload=False):
         try:
@@ -290,6 +294,9 @@ class Bridge:
         self.scope.configure([])
         self.scope.clear()
         self.scope.set_connected(False)
+        self.blackbox.stop()
+        self.blackbox.configure_channels([])
+        self.blackbox.set_output_dir(self.settings.get('csv_dir', ''))
         self.firmware, self.path, self.stamp = None, None, None
         self.loading_path = None
         self.firmware_revision += 1
@@ -448,6 +455,7 @@ class Bridge:
                     stale_firmware=self.stale_firmware, error=self.error,
                     frame=frame, frame_error=frame_error, transport=transport, logs=list(self.manager.log),
                     recording=self.recorder.state(),
+                    blackbox=self.blackbox.state(),
                     scope={**self.scope.state(), 'window_open': bool(self.scope_window)},
                     workspace=dict(name=self.workspace_name, path=str(self.workspace_path) if self.workspace_path else None,
                                    generation=self.workspace_generation, firmware_path=self.path,
@@ -671,6 +679,33 @@ class Bridge:
             return {'saved_path': str(target)}
         raise ValueError('Unknown scope action.')
 
+    def _blackbox_action(self, action, data):
+        if action == 'blackbox_stop':
+            self.blackbox.stop()
+            return None
+        if action == 'blackbox_arm':
+            if self.slots:
+                self.blackbox.configure_channels(self.slots)
+            self.blackbox.set_output_dir(self.settings.get('csv_dir', ''))
+            self.blackbox.arm()
+            return None
+        if action == 'blackbox_config':
+            if self.slots:
+                self.blackbox.configure_channels(self.slots)
+            self.blackbox.set_output_dir(self.settings.get('csv_dir', ''))
+            self.blackbox.configure(
+                enabled=data.get('enabled'),
+                channel=data.get('channel'),
+                edge=data.get('edge'),
+                level=data.get('level'),
+                hysteresis=data.get('hysteresis'),
+                pre_sec=data.get('pre_sec'),
+                post_sec=data.get('post_sec'),
+                auto_rearm=data.get('auto_rearm'),
+            )
+            return None
+        raise ValueError('Unknown blackbox action.')
+
     def _action(self, action, data):
         if action.startswith('workspace_'):
             return self._workspace_action(action, data)
@@ -680,6 +715,8 @@ class Bridge:
             return self._record_action(action, data)
         if action.startswith('scope_'):
             return self._scope_action(action, data)
+        if action.startswith('blackbox_'):
+            return self._blackbox_action(action, data)
         if action == 'state':
             return
         if action == 'demo':
@@ -768,6 +805,7 @@ class Bridge:
         elif action == 'settings':
             settings = self.validate_settings(data)
             self.settings = settings
+            self.blackbox.set_output_dir(self.settings.get('csv_dir', ''))
             self.firmware_revision += 1
             self.persist()
         elif action == 'transport_connect':
@@ -781,6 +819,7 @@ class Bridge:
                 self.recorder.stop('已切换通信链路', wait=True)
                 self.scope.stop_demo()
                 self.scope.configure([])
+                self.blackbox.configure_channels([])
                 self.manager.connect('serial', config, proxy_config)
                 self.serial_config = config
                 self.transport_config = {**self.transport_config, 'serial': config.to_dict()}
@@ -794,6 +833,7 @@ class Bridge:
                 self.recorder.stop('已切换通信链路', wait=True)
                 self.scope.stop_demo()
                 self.scope.configure([])
+                self.blackbox.configure_channels([])
                 self.manager.connect('tcp', config, proxy_config)
                 self.tcp_config = config
                 self.proxy_config = proxy_config
@@ -835,6 +875,7 @@ class Bridge:
                 if not self.manager.send(slots, fingerprint, **options):
                     raise ValueError(self.manager.error or 'Transport is disconnected.')
                 self.scope.configure(self.slots)
+                self.blackbox.configure_channels(self.slots)
             else:
                 self.manager.generate(slots, fingerprint, **options)
         else:

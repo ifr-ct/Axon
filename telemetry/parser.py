@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import zlib
 
-PARSER_CACHE_VERSION = 2
+PARSER_CACHE_VERSION = 3
 MAX_CACHE_ENTRIES = 16
 
 TYPE_MAP = {(2, 1): (6, 'bool'), (4, 4): (0, 'float'), (5, 4): (1, 'int32'), (7, 4): (2, 'uint32'),
@@ -29,7 +29,10 @@ def demo():
         ('g_system.temperature', 0x20000016, 5, 'int8'), ('g_system.state', 0x20000017, 6, 'uint8'),
         ('g_system.armed', 0x20000018, 6, 'bool'),
         ('g_diagnostic.external', 0x60000000, 0, 'float')]:
-        rows.append(dict(path=path, address=addr, type_id=tid, type=kind, size={0:4,1:4,2:4,3:2,4:2,5:1,6:1}[tid]))
+        row = dict(path=path, address=addr, type_id=tid, type=kind, size={0:4,1:4,2:4,3:2,4:2,5:1,6:1}[tid])
+        if path == 'g_system.state':
+            row['enum_map'] = {'0': 'IDLE', '1': 'STAND', '2': 'RUN', '3': 'JUMP', '4': 'FAULT'}
+        rows.append(row)
     return dict(name='demo_stm32h7.axf', fingerprint=0xA3F812C0, symbols=rows,
                 warnings=['Demo symbols • no firmware file loaded'], fingerprint_source='Demo fixture')
 
@@ -273,7 +276,19 @@ def parse_firmware(path, cache_dir=None):
             if key not in TYPE_MAP or tag not in ('DW_TAG_base_type', 'DW_TAG_enumeration_type'):
                 raise ValueError('unsupported type (pointer, double, or incomplete type)')
             tid, kind = TYPE_MAP[key]
-            rows.append(dict(path=path_name, address=address, type_id=tid, type=kind, size=elem_size))
+            row = dict(path=path_name, address=address, type_id=tid, type=kind, size=elem_size)
+            if tag == 'DW_TAG_enumeration_type':
+                enum_map = {}
+                for child in die.iter_children():
+                    if child.tag != 'DW_TAG_enumerator':
+                        continue
+                    ename = name(child)
+                    cval = attr(child, 'DW_AT_const_value')
+                    if ename and cval is not None:
+                        enum_map[str(int(cval))] = ename
+                if enum_map:
+                    row['enum_map'] = enum_map
+            rows.append(row)
 
     for cu in dwarf.iter_CUs():
         cu_name = name(cu.get_top_DIE())
