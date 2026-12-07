@@ -2465,19 +2465,15 @@
       }
       if (hudPts) hudPts.textContent = `Pts: ${fmtPtsCount(buf.count)}`;
 
-      if (!xCh || !drawYs.length || !buf.count) {
-        ctx.restore();
-        return;
-      }
-
-      const xArr = buf.cols.get(xCh);
-      const latestT = buf.times[buf.linearIndex(buf.count - 1)];
+      const hasData = !!(xCh && drawYs.length && buf.count > 0);
+      const xArr = hasData ? buf.cols.get(xCh) : null;
+      const latestT = hasData ? buf.times[buf.linearIndex(buf.count - 1)] : 0;
       const minT = latestT - (page.windowSec || 10);
-      const i0 = Math.max(0, buf.findIndexByTime(minT));
-      const i1 = buf.count - 1;
-      const yArrs = drawYs.map((p) => buf.cols.get(p));
+      const i0 = hasData ? Math.max(0, buf.findIndexByTime(minT)) : 0;
+      const i1 = hasData ? buf.count - 1 : -1;
+      const yArrs = hasData ? drawYs.map((p) => buf.cols.get(p)) : [];
 
-      // Compute bounds
+      // Compute bounds (always fall back to [-1, 1] so X/Y axes are visible immediately)
       let b = (!page.dynamicY && this.xyBounds) ? { ...this.xyBounds } : null;
       if (!b) {
         let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
@@ -2497,6 +2493,13 @@
         if (!Number.isFinite(xMin) || !Number.isFinite(yMin)) {
           b = { xMin: -1, xMax: 1, yMin: -1, yMax: 1 };
         } else {
+          // Include origin (0, 0) in phase-plane auto-fit when within 2x data span
+          const xSpanRaw = xMax - xMin;
+          const ySpanRaw = yMax - yMin;
+          if (xMin > 0 && xMin <= Math.max(xSpanRaw * 2, 1e-6)) xMin = 0;
+          if (xMax < 0 && -xMax <= Math.max(xSpanRaw * 2, 1e-6)) xMax = 0;
+          if (yMin > 0 && yMin <= Math.max(ySpanRaw * 2, 1e-6)) yMin = 0;
+          if (yMax < 0 && -yMax <= Math.max(ySpanRaw * 2, 1e-6)) yMax = 0;
           const xPad = xMax === xMin ? (Math.abs(xMin) * 0.1 || 1) : (xMax - xMin) * 0.08;
           const yPad = yMax === yMin ? (Math.abs(yMin) * 0.1 || 1) : (yMax - yMin) * 0.08;
           b = { xMin: xMin - xPad, xMax: xMax + xPad, yMin: yMin - yPad, yMax: yMax + yPad };
@@ -2550,6 +2553,59 @@
         ctx.lineTo(px, pad.top + ph);
         ctx.stroke();
         ctx.fillText(fmtVal(xv), px, pad.top + ph + 5);
+      }
+
+      // Always draw solid X & Y phase-plane axes (at true origin x=0 / y=0 when in view, else clamped to edge)
+      const axisColor = light ? 'rgba(15, 23, 42, 0.52)' : 'rgba(226, 232, 240, 0.45)';
+      const originX = toPx(0);
+      const originY = toPy(0);
+      const drawXAxisY = Math.max(pad.top, Math.min(pad.top + ph, originY));
+      const drawYAxisX = Math.max(pad.left, Math.min(pad.left + pw, originX));
+
+      ctx.strokeStyle = axisColor;
+      ctx.fillStyle = axisColor;
+      ctx.lineWidth = 1.35;
+      // Horizontal X axis + right arrowhead
+      ctx.beginPath();
+      ctx.moveTo(pad.left, drawXAxisY);
+      ctx.lineTo(pad.left + pw, drawXAxisY);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(pad.left + pw, drawXAxisY);
+      ctx.lineTo(pad.left + pw - 7, drawXAxisY - 3.5);
+      ctx.lineTo(pad.left + pw - 7, drawXAxisY + 3.5);
+      ctx.closePath();
+      ctx.fill();
+      // Vertical Y axis + top arrowhead
+      ctx.beginPath();
+      ctx.moveTo(drawYAxisX, pad.top + ph);
+      ctx.lineTo(drawYAxisX, pad.top);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(drawYAxisX, pad.top);
+      ctx.lineTo(drawYAxisX - 3.5, pad.top + 7);
+      ctx.lineTo(drawYAxisX + 3.5, pad.top + 7);
+      ctx.closePath();
+      ctx.fill();
+
+      // Axis labels ('X', 'Y', and '0' at origin when both zero lines are inside view)
+      ctx.font = 'bold 10px "JetBrains Mono", Consolas, monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = drawXAxisY < pad.top + 16 ? 'top' : 'bottom';
+      ctx.fillText('X', pad.left + pw - 9, drawXAxisY < pad.top + 16 ? drawXAxisY + 4 : drawXAxisY - 4);
+      ctx.textAlign = drawYAxisX > pad.left + pw - 20 ? 'right' : 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText('Y', drawYAxisX > pad.left + pw - 20 ? drawYAxisX - 6 : drawYAxisX + 6, pad.top + 4);
+      if (originX >= pad.left && originX <= pad.left + pw && originY >= pad.top && originY <= pad.top + ph) {
+        ctx.font = '10px "JetBrains Mono", Consolas, monospace';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'top';
+        ctx.fillText('0', originX - 4, originY + 3);
+      }
+
+      if (!hasData) {
+        ctx.restore();
+        return;
       }
 
       // Clip plot area & render each Y trajectory
